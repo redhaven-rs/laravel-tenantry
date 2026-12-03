@@ -1,0 +1,21 @@
+[package]
+name = "laravel-tenantry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Multi-tenancy for Laravel for Rust."
+license = "MIT"
+
+[dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database"] }
+# The framework has no public API that runs migrations on a chosen connection, so
+# `src/database.rs` uses this crate's migrator. `laravel-rust` pins the same version.
+laravel_database = { package = "laravel-rust-database", version = "0.1", default-features = false }
+serde = "1"
+serde_json = "1"
+sqlparser = { version = "0.64", features = ["visitor"] }
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database-sqlite"] }
