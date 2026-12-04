@@ -1,0 +1,207 @@
+mod common;
+
+use common::{Note, assert_stopped, with_databases, with_provider};
+use laravel::config::database::ConnectionConfig;
+use laravel::event;
+use laravel::testing::prelude::*;
+use laravel_tenantry::{
+    Error, Tenant, TenantCreated, TenantDeleted, TenantryServiceProvider, central, run, tenant,
+    tenants,
+};
+use serde_json::json;
+
+async fn notes() -> laravel::Result<u64> {
+    Note::query().count().await
+}
+
+#[laravel::test(app = with_databases)]
+async fn create_keeps_the_tenant_and_builds_its_database(_app: Application) -> laravel::Result<()> {
+    let events = event::fake();
+
+    let acme = tenants::create("acme")
+        .domain("Acme.Example.com")
+        .domain("acme.test")
+        .data(json!({ "name": "Acme", "seats": 5 }))
+        .await?;
+
+    assert_eq!(acme.id, "acme");
+    assert_eq!(acme.domains, ["acme.example.com", "acme.test"]);
+    assert_eq!(acme.get::<String>("name").as_deref(), Some("Acme"));
+    assert_eq!(acme.get::<u32>("seats"), Some(5));
+    assert_eq!(acme.get::<u32>("name"), None);
+    assert_eq!(acme.get::<String>("plan"), None);
+    assert_eq!(tenants::find("acme").await?, Some(acme.clone()));
+    assert_eq!(run("acme", notes).await?, 0);
+    events.assert_dispatched_where::<TenantCreated>(|event| event.tenant == acme);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn the_registry_finds_tenants_from_inside_a_tenant(_app: Application) -> laravel::Result<()> {
+    let globex = tenants::create("globex").domain("globex.test").await?;
+    let acme = tenants::create("acme").await?;
+
+    run("acme", async || {
+        assert_eq!(tenants::all().await?, [acme.clone(), globex.clone()]);
+        assert_eq!(
+            tenants::for_domain("GLOBEX.test").await?,
+            Some(globex.clone())
+        );
+        assert_eq!(tenants::for_domain("acme.test").await?, None);
+        assert_eq!(tenants::find("initech").await?, None);
+        assert_eq!(tenants::create("initech").await?.data, json!({}));
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(tenants::all().await?.len(), 3);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn create_refuses_a_tenant_or_a_domain_that_exists(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme").domain("acme.test").await?;
+
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create("acme")]);
+    assert_stopped!(
+        Error::DomainTaken { .. },
+        [tenants::create("globex")
+            .domain("globex.test")
+            .domain("acme.test")]
+    );
+    assert_stopped!(
+        Error::InvalidId,
+        [tenants::create("a b"), tenants::create("")]
+    );
+
+    assert_eq!(tenants::all().await?.len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn tenant_returns_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
+    let acme = tenants::create("acme")
+        .data(json!({ "name": "Acme" }))
+        .await?;
+
+    assert_eq!(run("acme", tenant).await?, acme);
+    assert_stopped!(Error::NoTenant, [tenant(), central(tenant)]);
+    assert_stopped!(Error::UnknownTenant { .. }, [run("globex", tenant)]);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme").domain("acme.test").await?;
+    let globex = tenants::create("globex").domain("globex.test").await?;
+    let events = event::fake();
+
+    tenants::delete("acme").await?;
+
+    assert_eq!(tenants::all().await?, [globex]);
+    assert_eq!(tenants::for_domain("acme.test").await?, None);
+    events.assert_dispatched_where::<TenantDeleted>(|event| event.tenant.id == "acme");
+    assert_stopped!(Error::UnknownTenant { .. }, [tenants::delete("acme")]);
+
+    // The domain is free again.
+    tenants::create("acme").domain("acme.test").await?;
+    Ok(())
+}
+
+fn with_an_app_url() -> Application {
+    common::configure()
+        .with_env("APP_URL", "https://portal.example.com:8443")
+        .create()
+}
+
+#[laravel::test(app = with_an_app_url)]
+async fn a_url_is_on_the_first_domain_of_the_tenant(_app: Application) {
+    let tenant = |domains: &[&str]| Tenant {
+        id: "acme".to_owned(),
+        data: json!({}),
+        domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+    };
+    let acme = tenant(&["acme.test", "acme.example.com"]);
+
+    assert_eq!(
+        acme.url("/invoices?page=2").as_deref(),
+        Some("https://acme.test:8443/invoices?page=2")
+    );
+    assert_eq!(
+        acme.url("invoices").as_deref(),
+        Some("https://acme.test:8443/invoices")
+    );
+    assert_eq!(acme.url("").as_deref(), Some("https://acme.test:8443"));
+    assert_eq!(
+        acme.url("https://portal.example.com:8443/invoices/5")
+            .as_deref(),
+        Some("https://acme.test:8443/invoices/5")
+    );
+    assert_eq!(
+        acme.url("http://localhost").as_deref(),
+        Some("https://acme.test:8443")
+    );
+    assert_eq!(
+        tenant(&["acme"]).url("/invoices").as_deref(),
+        Some("https://acme.portal.example.com:8443/invoices")
+    );
+    assert_eq!(tenant(&[]).url("/invoices"), None);
+}
+
+/// An application whose tenants name their own database in `data`.
+fn with_connections() -> Application {
+    let connection = |tenant: &Tenant| {
+        let url: String = tenant
+            .get("database")
+            .expect("the tenant names its database");
+        let mut connection = ConnectionConfig::new(url);
+        connection.max_connections = 1;
+        connection
+    };
+
+    with_provider(
+        TenantryServiceProvider::new()
+            .tenant_connection(connection)
+            .tenant_database(common::tenant_migrations()),
+    )
+}
+
+#[laravel::test(app = with_connections)]
+async fn tenant_connection_gets_the_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme")
+        .data(json!({ "database": "sqlite::memory:" }))
+        .await?;
+
+    assert_eq!(run("acme", notes).await?, 0);
+    Ok(())
+}
+
+#[laravel::test(app = with_connections)]
+async fn a_tenant_whose_database_cannot_be_built_is_not_kept(
+    _app: Application,
+) -> laravel::Result<()> {
+    let missing = json!({ "database": "sqlite:///tenantry/no/such/directory/acme.sqlite" });
+
+    assert!(tenants::create("acme").data(missing).await.is_err());
+
+    assert_eq!(tenants::find("acme").await?, None);
+    Ok(())
+}
+
+#[laravel::test(app = with_connections)]
+async fn work_as_a_tenant_that_does_not_exist_reaches_no_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create("acme")
+        .data(json!({ "database": "sqlite::memory:" }))
+        .await?;
+
+    assert!(run("globex", notes).await.is_err());
+    assert!(
+        run("globex", || laravel::db::table("tenants").count())
+            .await
+            .is_err()
+    );
+    assert_eq!(run("acme", notes).await?, 0);
+    Ok(())
+}

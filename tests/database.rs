@@ -1,27 +1,10 @@
 mod common;
 
+use common::{Note, with_databases as create};
 use laravel::db;
-use laravel::model::{create, model};
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{TenantryServiceProvider, central, migrate, run};
-
-#[model]
-pub struct Note {
-    pub id: i64,
-    pub body: String,
-}
-
-/// An application in which each tenant has a database of its own.
-fn create() -> Application {
-    common::configure()
-        .with_providers(|providers| {
-            let migrations = laravel::db::migrations!("tests/migrations/tenant");
-            providers.add(
-                TenantryServiceProvider::new().tenant_database(migrations, |_| common::memory()),
-            );
-        })
-        .create()
-}
 
 async fn bodies() -> laravel::Result<Vec<String>> {
     Note::query().order_by(Note::id).pluck(Note::body).await
@@ -32,8 +15,8 @@ async fn migrate_builds_the_database_of_a_tenant(_app: Application) -> laravel::
     assert_eq!(migrate("acme").await?, 1);
     assert_eq!(migrate("acme").await?, 0);
 
-    assert_eq!(run("acme", bodies()).await?, [""; 0]);
-    assert!(run("globex", bodies()).await.is_err());
+    assert_eq!(run("acme", bodies).await?, [""; 0]);
+    assert!(run("globex", bodies).await.is_err());
     assert!(bodies().await.is_err());
     Ok(())
 }
@@ -43,25 +26,26 @@ async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> lar
     migrate("acme").await?;
     migrate(42).await?;
 
-    run("acme", create!(Note { body: "Buy anvils" })).await?;
-    run(
-        42,
+    run("acme", || create!(Note { body: "Buy anvils" })).await?;
+    run(42, || {
         create!(Note {
             body: "Sell anvils"
-        }),
-    )
+        })
+    })
     .await?;
-    run(
-        "acme",
+    run("acme", || {
         create!(Note {
             body: "Paint tunnel"
-        }),
-    )
+        })
+    })
     .await?;
 
-    assert_eq!(run("acme", bodies()).await?, ["Buy anvils", "Paint tunnel"]);
-    assert_eq!(run(42, bodies()).await?, ["Sell anvils"]);
-    let (acme, other) = tokio::join!(run("acme", bodies()), run(42, bodies()));
+    assert_eq!(run("acme", bodies).await?, ["Buy anvils", "Paint tunnel"]);
+    assert_eq!(run(42, bodies).await?, ["Sell anvils"]);
+    // The closure builds the query as the tenant, so the query uses the tenant's database.
+    assert_eq!(run("acme", || Note::query().count()).await?, 2);
+    assert_eq!(run(42, || db::table("notes").count()).await?, 1);
+    let (acme, other) = tokio::join!(run("acme", bodies), run(42, bodies));
     assert_eq!((acme?.len(), other?.len()), (2, 1));
     Ok(())
 }
@@ -72,10 +56,11 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
 
     assert_eq!(connection().await?, "app");
-    run("acme", async {
+    run("acme", || async {
         assert_eq!(connection().await?, "tenant_acme");
-        assert_eq!(run(42, connection()).await?, "tenant_42");
-        assert_eq!(central(connection()).await?, "app");
+        assert_eq!(run(42, connection).await?, "tenant_42");
+        assert_eq!(run("007", connection).await?, "tenant_007");
+        assert_eq!(central(connection).await?, "app");
         assert_eq!(laravel::task::spawn(connection()).await??, "tenant_acme");
         assert_eq!(connection().await?, "tenant_acme");
         Ok(())
@@ -83,22 +68,54 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
     .await
 }
 
-#[laravel::test(app = create)]
-async fn the_command_migrates_the_tenants_it_names(app: Application) -> laravel::Result<()> {
-    app.command("tenants:migrate acme 42")
-        .await
-        .assert_successful()
-        .assert_output_contains("Tenant `acme`: migrations ran: 1.")
-        .assert_output_contains("Tenant `42`: migrations ran: 1.");
+/// The queue's `database` connection, its failed jobs, its batches, and the workflow stores.
+fn infrastructure_connections() -> Vec<Option<String>> {
+    use laravel::config::queue::{ConnectionConfig, FailedJobs};
+    use laravel::config::workflow::StoreConfig;
 
-    run(
-        42,
-        create!(Note {
-            body: "Sell anvils"
-        }),
-    )
-    .await?;
-    assert_eq!(run(42, bodies()).await?, ["Sell anvils"]);
-    assert_eq!(migrate("acme").await?, 0);
-    Ok(())
+    let config = laravel::config();
+    let Some(ConnectionConfig::Database(queue)) = config.queue.connections.get("database") else {
+        panic!("the `database` queue connection is a database queue");
+    };
+    let FailedJobs::Database(failed) = &config.queue.failed else {
+        panic!("failed jobs are in a database");
+    };
+    let mut connections = vec![
+        queue.connection.clone(),
+        failed.connection.clone(),
+        config.queue.batches.connection.clone(),
+    ];
+    for store in config.workflow.stores.values() {
+        if let StoreConfig::Database(store) = store {
+            connections.push(store.connection.clone());
+        }
+    }
+    connections
+}
+
+fn with_a_connection_for_failed_jobs() -> Application {
+    common::configure()
+        .with_env("DB_CONNECTION", "app")
+        .with_env("DB_QUEUE_FAILED_CONNECTION", "audit")
+        .with_providers(|providers| {
+            providers
+                .add(TenantryServiceProvider::new().tenant_database(common::tenant_migrations()));
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_connection_for_failed_jobs)]
+async fn jobs_and_workflow_runs_stay_in_the_central_database(_app: Application) {
+    let connections = infrastructure_connections();
+
+    assert!(connections.len() > 3, "{connections:?}");
+    for (index, connection) in connections.iter().enumerate() {
+        let expected = if index == 1 { "audit" } else { "app" };
+        assert_eq!(connection.as_deref(), Some(expected), "{connections:?}");
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Application) {
+    assert!(infrastructure_connections().iter().all(Option::is_none));
 }

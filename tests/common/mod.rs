@@ -54,6 +54,29 @@ pub fn configure() -> ApplicationBuilder {
         })
 }
 
+laravel::db::migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
+
+#[model]
+pub struct Note {
+    pub id: i64,
+    pub body: String,
+}
+
+/// An application in which each tenant has a database of its own, and the central database has
+/// the `tenants` table.
+pub fn with_databases() -> Application {
+    with_provider(TenantryServiceProvider::new().tenant_database(tenant_migrations()))
+}
+
+pub fn with_provider(provider: TenantryServiceProvider) -> Application {
+    configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
 /// A new, empty SQLite database for each connection that uses this configuration.
 pub fn memory() -> ConnectionConfig {
     let mut connection = ConnectionConfig::new("sqlite::memory:");
@@ -95,7 +118,7 @@ pub async fn seed() -> laravel::Result<()> {
 
 /// The names of the projects of every tenant.
 pub async fn names() -> laravel::Result<Vec<String>> {
-    laravel_tenantry::central(Project::query().order_by(Project::id).pluck(Project::name)).await
+    laravel_tenantry::central(|| Project::query().order_by(Project::id).pluck(Project::name)).await
 }
 
 /// The statements that reach the database from now on.

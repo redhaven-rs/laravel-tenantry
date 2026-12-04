@@ -17,7 +17,7 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     seed().await?;
     let statements = statements();
 
-    run(1, async {
+    run(1, || async {
         assert_stopped!(
             Error::Unscoped { .. },
             [
@@ -79,7 +79,7 @@ async fn a_statement_outside_a_tenant_is_stopped(_app: Application) -> laravel::
 async fn a_query_with_the_tenant_runs(_app: Application) -> laravel::Result<()> {
     seed().await?;
 
-    run(1, async {
+    run(1, || async {
         let projects = Project::query().filter(tenant(1)).order_by(Project::id);
         assert_eq!(projects.pluck(Project::name).await?, ["Alpha", "Beta"]);
         assert_eq!(Project::query().filter(tenant(1)).count().await?, 2);
@@ -113,7 +113,7 @@ async fn a_query_with_the_tenant_runs(_app: Application) -> laravel::Result<()> 
 async fn a_model_that_was_read_saves_and_deletes_itself(_app: Application) -> laravel::Result<()> {
     seed().await?;
 
-    run(1, async {
+    run(1, || async {
         let mut alpha = Project::query().filter(tenant(1)).find_or_fail(1).await?;
         update!(alpha { name: "Aleph" }).await?;
         assert_eq!(names().await?, ["Aleph", "Beta", "Gamma"]);
@@ -129,9 +129,9 @@ async fn other_tables_and_central_work_are_not_guarded(_app: Application) -> lar
     seed().await?;
 
     assert_eq!(User::query().count().await?, 2);
-    assert_eq!(central(Project::query().count()).await?, 3);
+    assert_eq!(central(|| Project::query().count()).await?, 3);
     let owners = User::query().has(User::unscoped_projects);
-    assert_eq!(central(owners.count()).await?, 1);
+    assert_eq!(central(|| owners.count()).await?, 1);
     Ok(())
 }
 
@@ -141,7 +141,7 @@ async fn a_query_built_in_central_work_but_awaited_outside_it_is_stopped(
 ) -> laravel::Result<()> {
     seed().await?;
 
-    let query = central(async { Project::query() }).await;
+    let query = central(|| async { Project::query() }).await;
     assert_stopped!(Error::Outside { .. }, [query.get()]);
     Ok(())
 }

@@ -1,0 +1,361 @@
+//! The tenants that the application knows, and the domains that serve them. Both live in the
+//! application's own database, in the `tenants` and `domains` tables.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use laravel::db::{self, Condition, col, values};
+use laravel::event::Event;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::tenant::{self, Id, Scope};
+use crate::{Error, central, database};
+
+/// A tenant of the application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Tenant {
+    /// The ID that [`run`](crate::run) takes. It also names the tenant's database.
+    pub id: String,
+    /// What the application keeps about the tenant, such as its name or its plan.
+    pub data: Value,
+    /// The domains that serve the tenant, oldest first.
+    pub domains: Vec<String>,
+}
+
+impl Tenant {
+    /// Returns the value that [`data`](Self::data) holds under `key`, or `None` when it holds no
+    /// such value or the value isn't a `T`.
+    #[must_use]
+    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.data.get(key)?).ok()
+    }
+
+    /// Returns the URL of `location` on the tenant's first domain, with the scheme and the port
+    /// of `APP_URL`. `location` is a path, or a URL of the application, such as `route!` returns.
+    /// Outside a request, the framework builds each URL from `APP_URL`, which no tenant serves.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// let tenant = laravel_tenantry::tenant().await?;
+    /// let invoices = tenant.url("/invoices");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A domain without a dot is a subdomain of the host of `APP_URL`. It returns `None` when
+    /// the tenant has no domain.
+    #[must_use]
+    pub fn url(&self, location: &str) -> Option<String> {
+        let domain = self.domains.first()?;
+        let app_url = &laravel::config().app.url;
+        let (scheme, authority) = app_url.split_once("://").unwrap_or(("http", app_url));
+        let authority = authority.split('/').next().unwrap_or_default();
+        let (host, port) = match authority.rfind(':') {
+            // A colon inside the brackets of an IPv6 address starts no port.
+            Some(colon) if !authority[colon..].contains(']') => authority.split_at(colon),
+            _ => (authority, ""),
+        };
+        let subdomain_of = if domain.contains('.') { "" } else { host };
+        let dot = if subdomain_of.is_empty() { "" } else { "." };
+
+        // The path of a URL starts at the first `/` after its host.
+        let path = match location.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
+            None => location,
+        };
+        let slash = if path.is_empty() || path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+
+        Some(format!(
+            "{scheme}://{domain}{dot}{subdomain_of}{port}{slash}{path}"
+        ))
+    }
+}
+
+/// A tenant was [created](create). Its database exists and is migrated.
+#[derive(Event)]
+pub struct TenantCreated {
+    pub tenant: Tenant,
+}
+
+/// A tenant was [deleted](delete), with its database.
+#[derive(Event)]
+pub struct TenantDeleted {
+    pub tenant: Tenant,
+}
+
+/// Returns the tenant that the current work [runs](crate::run) as.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// let tenant = laravel_tenantry::tenant().await?;
+/// let name: Option<String> = tenant.get("name");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A request that Tenantry identified already has its tenant. Other work reads the tenant from
+/// the database once.
+///
+/// # Errors
+///
+/// Returns an error when no tenant is active, or when the tenant isn't in the `tenants` table.
+pub async fn tenant() -> laravel::Result<Tenant> {
+    match Scope::current() {
+        Some(Scope::Tenant(_, Some(tenant))) => Ok(Tenant::clone(&tenant)),
+        Some(Scope::Tenant(id, None)) => laravel::once_for(id.to_string(), known).await,
+        _ => Err(Error::NoTenant.into()),
+    }
+}
+
+/// The tenant with the ID `id`, which must exist.
+pub(crate) async fn known(id: String) -> laravel::Result<Tenant> {
+    match find(&id).await? {
+        Some(tenant) => Ok(tenant),
+        None => Err(Error::UnknownTenant { id }.into()),
+    }
+}
+
+/// Returns every tenant, in the order of their IDs.
+///
+/// # Errors
+///
+/// Returns an error when the query fails.
+pub async fn all() -> laravel::Result<Vec<Tenant>> {
+    load(None).await
+}
+
+/// Returns the tenant with the ID `id`.
+///
+/// # Errors
+///
+/// Returns an error when the query fails.
+pub async fn find(id: &str) -> laravel::Result<Option<Tenant>> {
+    Ok(load(Some(col("tenants.id").eq(id))).await?.pop())
+}
+
+/// Returns the tenant with the ID `id`.
+///
+/// # Errors
+///
+/// Returns an error with the status 404 when no tenant has the ID, or an error when the query
+/// fails.
+pub async fn find_or_fail(id: &str) -> laravel::Result<Tenant> {
+    known(id.to_owned()).await
+}
+
+/// Returns the tenant that `domain` serves.
+///
+/// # Errors
+///
+/// Returns an error when the query fails.
+pub async fn for_domain(domain: &str) -> laravel::Result<Option<Tenant>> {
+    let served = db::table("domains")
+        .select(["tenant_id"])
+        .filter(col("domain").eq(domain.to_lowercase()));
+
+    Ok(load(Some(col("tenants.id").is_in(served))).await?.pop())
+}
+
+#[derive(db::FromRow)]
+struct Row {
+    id: String,
+    #[db(json)]
+    data: Value,
+    domain: Option<String>,
+}
+
+/// Reads the tenants that match `filter`, each with its domains, in one query.
+async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
+    let rows = central(|| {
+        db::table("tenants")
+            .left_join("domains", col("domains.tenant_id").eq(col("tenants.id")))
+            .select(["tenants.id", "tenants.data", "domains.domain"])
+            .filter(db::all(filter))
+            .order_by("tenants.id")
+            .order_by("domains.id")
+            .get::<Row>()
+    })
+    .await?;
+
+    let mut tenants: Vec<Tenant> = Vec::new();
+    for row in rows {
+        if tenants.last().is_none_or(|tenant| tenant.id != row.id) {
+            tenants.push(Tenant {
+                id: row.id,
+                data: row.data,
+                domains: Vec::new(),
+            });
+        }
+        if let (Some(tenant), Some(domain)) = (tenants.last_mut(), row.domain) {
+            tenant.domains.push(domain);
+        }
+    }
+
+    Ok(tenants)
+}
+
+/// Creates the tenant with the ID `id`: its row, its domains, and its migrated database.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel_tenantry::tenants;
+/// use serde_json::json;
+///
+/// let acme = tenants::create("acme")
+///     .domain("acme.example.com")
+///     .data(json!({ "name": "Acme" }))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Awaiting it dispatches [`TenantCreated`]. It returns an error when the ID can't be a tenant
+/// ID, when the tenant or one of its domains exists, or when the database can't be built. A
+/// tenant whose database can't be built isn't kept.
+pub fn create(id: impl ToString) -> Create {
+    Create {
+        id: id.to_string(),
+        domains: Vec::new(),
+        data: Value::Object(serde_json::Map::new()),
+    }
+}
+
+/// A tenant to create. See [`create`].
+#[must_use = "a tenant is created when you await it"]
+pub struct Create {
+    id: String,
+    domains: Vec<String>,
+    data: Value,
+}
+
+impl Create {
+    /// Adds a domain that serves the tenant.
+    pub fn domain(mut self, domain: impl AsRef<str>) -> Self {
+        self.domains.push(domain.as_ref().to_lowercase());
+        self
+    }
+
+    /// Sets what the application keeps about the tenant.
+    pub fn data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+
+    async fn run(self) -> laravel::Result<Tenant> {
+        let id = Id::new(&self.id)?;
+        let tenant = Tenant {
+            id: self.id,
+            data: self.data,
+            domains: self.domains,
+        };
+
+        // The row comes first, so that two requests can't build one tenant at the same time.
+        central(|| insert(&tenant)).await?;
+        if database::central().is_some()
+            && let Err(error) = database::prepare(&id, Some(&tenant)).await
+        {
+            central(|| remove(&tenant.id)).await?;
+            return Err(error);
+        }
+        TenantCreated {
+            tenant: tenant.clone(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(tenant)
+    }
+}
+
+impl IntoFuture for Create {
+    type Output = laravel::Result<Tenant>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
+    }
+}
+
+async fn insert(tenant: &Tenant) -> laravel::Result<()> {
+    if db::table("tenants")
+        .filter(col("id").eq(&tenant.id))
+        .exists()
+        .await?
+    {
+        return Err(Error::TenantExists {
+            id: tenant.id.clone(),
+        }
+        .into());
+    }
+    let taken: Option<String> = db::table("domains")
+        .filter(col("domain").is_in(tenant.domains.clone()))
+        .value("domain")
+        .await?;
+    if let Some(domain) = taken {
+        return Err(Error::DomainTaken { domain }.into());
+    }
+
+    db::transaction(async |_| {
+        db::table("tenants")
+            .insert(values! { id: &tenant.id, data: &tenant.data })
+            .await?;
+        let domains = tenant.domains.iter();
+        let domains: Vec<_> = domains
+            .map(|domain| values! { domain: domain, tenant_id: &tenant.id })
+            .collect();
+        if !domains.is_empty() {
+            db::table("domains").insert(domains).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn remove(id: &str) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        db::table("domains")
+            .filter(col("tenant_id").eq(id))
+            .delete()
+            .await?;
+        db::table("tenants")
+            .filter(col("id").eq(id))
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Deletes the tenant with the ID `id`: its row, its domains, and its database.
+///
+/// It dispatches [`TenantDeleted`]. In the `testing` environment, the database stays, because
+/// tests share it.
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, or when the database can't be dropped. The
+/// tenant's row is gone by then.
+pub async fn delete(id: &str) -> laravel::Result<()> {
+    let tenant = known(id.to_owned()).await?;
+
+    central(|| remove(id)).await?;
+    database::destroy(&Id::new(id)?, &tenant).await?;
+    TenantDeleted { tenant }.dispatch().await
+}
+
+/// Runs `work` as `tenant`, which the caller already read, so that [`tenant`] needs no query.
+pub(crate) async fn run<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    let id = Id::new(&tenant.id)?;
+
+    Ok(tenant::run_as(id, Some(Arc::new(tenant)), work).await)
+}

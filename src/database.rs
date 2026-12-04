@@ -1,35 +1,44 @@
 //! A database of its own for each tenant.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use laravel::config::database::ConnectionConfig;
-use laravel::console::{Console, clap};
-use laravel::db::{self, Migrations};
+use laravel::config::app::Environment;
+use laravel::config::database::{ConnectionConfig, Host, Source};
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::{self, AnyConnection, Driver, Migrations};
 use laravel_database::db::migrations::Migrator;
-use serde::Serialize;
+use laravel_database::db::migrations::database::drop_all;
+use tokio::sync::Mutex;
 
-use crate::tenant::{self, Id};
+use crate::registry::{self, Tenant};
+use crate::tenant::Id;
 use crate::{Error, Tenancy};
+
+pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
 
 /// How to reach a tenant's database, and the migrations that build it.
 #[derive(Clone)]
 pub(crate) struct Database {
     pub(crate) migrations: Migrations,
-    pub(crate) connection: Arc<dyn Fn(&str) -> ConnectionConfig + Send + Sync>,
+    /// Returns a tenant's connection. Without it, a tenant uses the application's own connection,
+    /// with another database.
+    pub(crate) connection: Option<Resolver>,
+    /// A tenant's database is this prefix, then the tenant's ID.
+    pub(crate) prefix: String,
 }
 
-/// Registers the connection to the database of tenant `id`, and returns the connection's name.
-/// Returns `None` when tenants have no database of their own.
-pub(crate) fn connect(id: &Id) -> Option<String> {
-    let config = laravel::config();
-    let database = config.get::<Tenancy>()?.database.as_ref()?;
-    let name = format!("tenant_{id}");
-    let manager = db::manager();
-    if manager.connection(&name).is_err() {
-        manager.add_connection(name.clone(), (database.connection)(&id.to_string()));
-    }
+/// An unused connection to a tenant's database closes after this time, so that an application
+/// with many tenants holds connections only for the tenants in use.
+const IDLE: Duration = Duration::from_secs(60);
 
-    Some(name)
+/// The framework's migrator takes no lock, and two runs on one database fail.
+static PREPARING: Mutex<()> = Mutex::const_new(());
+
+/// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
+/// database of their own.
+pub(crate) fn connection(id: &Id) -> Option<String> {
+    central().map(|_| format!("tenant_{id}"))
 }
 
 /// The name of the application's own connection, when tenants have a database of their own.
@@ -40,57 +49,317 @@ pub(crate) fn central() -> Option<String> {
     Some(config.database.default.clone())
 }
 
+pub(crate) fn is_registered(connection: &str) -> bool {
+    db::manager().connection(connection).is_ok()
+}
+
+/// Registers the connection to the database of tenant `id`, and returns its name. `tenant` is the
+/// tenant's row, when the caller has it.
+pub(crate) async fn register(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<String> {
+    let config = laravel::config();
+    let database = config
+        .get::<Tenancy>()
+        .and_then(|tenancy| tenancy.database.as_ref())
+        .ok_or(Error::NoTenantDatabase)?;
+    let name = format!("tenant_{id}");
+    let manager = db::manager();
+    if manager.connection(&name).is_ok() {
+        return Ok(name);
+    }
+
+    let connection = match (&database.connection, tenant) {
+        (Some(resolve), Some(tenant)) => resolve(tenant),
+        (Some(resolve), None) => resolve(&registry::known(id.to_string()).await?),
+        (None, _) => {
+            let central = manager.configuration(&config.database.default)?;
+            retarget(&central, &format!("{}{id}", database.prefix))?.idle_timeout(IDLE)
+        }
+    };
+    manager.add_connection(name.clone(), connection);
+
+    Ok(name)
+}
+
+/// `connection`, to the database `database` on the same servers.
+fn retarget(connection: &ConnectionConfig, database: &str) -> Result<ConnectionConfig, Error> {
+    let swap = |url: &str| with_database(url, database).ok_or(Error::NotAUrl);
+    let Source::Url(url) = &connection.source else {
+        return Err(Error::NotAUrl);
+    };
+
+    let mut connection = connection.clone();
+    connection.source = Source::Url(swap(url)?);
+    let endpoints = [&mut connection.write, &mut connection.read];
+    for host in endpoints
+        .into_iter()
+        .flatten()
+        .flat_map(|endpoint| &mut endpoint.hosts)
+    {
+        if let Host::Url(url) = host {
+            *url = swap(url)?;
+        }
+    }
+
+    Ok(connection)
+}
+
+/// `url` with `database` in place of its database. A SQLite URL gets the file `{database}.sqlite`
+/// beside its own file, and an in-memory database stays in memory.
+fn with_database(url: &str, database: &str) -> Option<String> {
+    let (location, options) = url.split_at(url.find('?').unwrap_or(url.len()));
+
+    if location.starts_with("sqlite:") {
+        if location.ends_with(":memory:") || options.contains("mode=memory") {
+            return Some(url.to_owned());
+        }
+        let directory = &location[..=location.rfind(['/', ':'])?];
+        // SQLite creates the file only in this mode.
+        let options = match options {
+            "" => "?mode=rwc".to_owned(),
+            options if options.contains("mode=") => options.to_owned(),
+            options => format!("{options}&mode=rwc"),
+        };
+        return Some(format!("{directory}{database}.sqlite{options}"));
+    }
+
+    let server = &location[..=path_of(location)?];
+    Some(format!("{server}{database}{options}"))
+}
+
+/// The database that a PostgreSQL or MySQL URL names.
+fn database_of(url: &str) -> Option<&str> {
+    let location = &url[..url.find('?').unwrap_or(url.len())];
+    let database = &location[path_of(location)? + 1..];
+
+    (!database.is_empty()).then_some(database)
+}
+
+/// Where the path of a URL starts: the first `/` after its host.
+fn path_of(location: &str) -> Option<usize> {
+    let host = location.find("://")? + 3;
+
+    Some(host + location[host..].find('/')?)
+}
+
 /// Runs the pending tenant migrations on the database of the tenant with the ID `tenant`, and
-/// returns how many migrations ran. Call it when you create a tenant, and after you add a tenant
-/// migration.
+/// returns how many migrations ran. Call it after you add a tenant migration.
+/// [`tenants::create`](crate::tenants::create) calls it for a new tenant.
 ///
-/// The database must exist. SQLite creates its file when the connection URL ends in `?mode=rwc`.
+/// On PostgreSQL, MySQL, and MariaDB, it creates the database first when the server doesn't have
+/// it. SQLite creates its own file.
 ///
 /// # Errors
 ///
 /// Returns an error when the application has no
-/// [tenant database](crate::TenantryServiceProvider::tenant_database), or when a migration fails.
-///
-/// # Panics
-///
-/// Panics if `tenant` doesn't serialize to a string or an integer.
-pub async fn migrate(tenant: impl Serialize) -> laravel::Result<usize> {
-    tenant::run(tenant, migrate_current()).await
+/// [tenant database](crate::TenantryServiceProvider::tenant_database), when `tenant` can't be a
+/// tenant ID, or when a migration fails.
+pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
+    prepare(&Id::new(&tenant.to_string())?, None).await
 }
 
-async fn migrate_current() -> laravel::Result<usize> {
+/// Creates the database of tenant `id` when its server doesn't have it, and runs the pending
+/// tenant migrations on it.
+pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<usize> {
+    let _one_at_a_time = PREPARING.lock().await;
+    let name = register(id, tenant).await?;
     let config = laravel::config();
-    let Some(database) = config
+    let migrations = config
         .get::<Tenancy>()
         .and_then(|tenancy| tenancy.database.as_ref())
-    else {
-        return Err(Error::NoTenantDatabase.into());
-    };
+        .map(|database| &database.migrations)
+        .ok_or(Error::NoTenantDatabase)?;
+    let manager = db::manager();
+    let registered = manager.connection(&name)?;
+
+    // SQLite creates its own file, and an in-memory database belongs to its connection.
+    if registered.driver() == Driver::Sqlite {
+        let migrator = Migrator {
+            connection: registered,
+            migrations,
+        };
+        return migrator.migrate(|_| {}).await;
+    }
+
+    // In a test, the registered connection never commits, and each test would build the tables
+    // again. This connection commits, so the database is built once.
+    let connection = manager.connect(registered.configuration().clone())?;
     let migrator = Migrator {
-        connection: db::default_connection()?,
-        migrations: &database.migrations,
+        connection: connection.clone(),
+        migrations,
     };
+    let ran = async {
+        create(&connection).await?;
+        migrator.migrate(|_| {}).await
+    }
+    .await;
+    connection.close().await;
 
-    migrator.migrate(|_| {}).await
+    ran
 }
 
-/// Run the pending tenant migrations on the databases of the given tenants.
-#[derive(clap::Parser)]
-#[command(name = "tenants:migrate")]
-pub(crate) struct Migrate {
-    /// The IDs of the tenants to migrate.
-    #[arg(required = true)]
-    tenants: Vec<String>,
-}
-
-#[laravel::console::command]
-impl Migrate {
-    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        for tenant in &self.tenants {
-            let ran = tenant::run_as(Id::parse(tenant), migrate_current()).await?;
-            console.line(format!("Tenant `{tenant}`: migrations ran: {ran}."));
+/// Creates the database that `connection` names, when its server doesn't have it. A connection
+/// that isn't a URL names no database that Tenantry can read, so its database must exist.
+async fn create(connection: &AnyConnection) -> laravel::Result<()> {
+    let Some((server, database)) = server(connection)? else {
+        return Ok(());
+    };
+    let created = async {
+        if connection.driver() != Driver::Postgres {
+            let sql = format!(
+                "CREATE DATABASE IF NOT EXISTS {}",
+                quote(connection, &database)
+            );
+            return statement(&server, sql).await;
         }
 
-        Ok(())
+        // PostgreSQL has no `IF NOT EXISTS` here. Another process can create the database between
+        // the check and the statement, so check again when the statement fails.
+        let exists = async || {
+            let found = db::query!(
+                &server,
+                "SELECT datname::text FROM pg_database WHERE datname = {database}"
+            );
+            Ok::<_, laravel::Error>(!found.select_as::<String>().await?.is_empty())
+        };
+        if exists().await? {
+            return Ok(());
+        }
+        let sql = format!("CREATE DATABASE {}", quote(connection, &database));
+        match statement(&server, sql).await {
+            Err(error) if !exists().await? => Err(error),
+            _ => Ok(()),
+        }
+    }
+    .await;
+    server.close().await;
+
+    created
+}
+
+/// Drops the database of tenant `id`, and forgets its connection. SQLite has no databases to
+/// drop, so its tables are dropped.
+pub(crate) async fn destroy(id: &Id, tenant: &Tenant) -> laravel::Result<()> {
+    if central().is_none() {
+        return Ok(());
+    }
+    let name = register(id, Some(tenant)).await?;
+    let manager = db::manager();
+    let connection = manager.connection(&name)?;
+    manager.remove_connection(&name);
+    // Tests share a tenant's database, and the test's own connection to it stays open.
+    if laravel::config().app.env == Environment::Testing {
+        return Ok(());
+    }
+
+    if connection.driver() == Driver::Sqlite {
+        let dropped = drop_all(&connection).await;
+        connection.close().await;
+        return dropped;
+    }
+    connection.close().await;
+    let (server, database) = server(&connection)?.ok_or(Error::NotAUrl)?;
+    let force = match connection.driver() {
+        // Other servers of the application can hold idle connections to the database.
+        Driver::Postgres => " WITH (FORCE)",
+        _ => "",
+    };
+    let sql = format!(
+        "DROP DATABASE IF EXISTS {}{force}",
+        quote(&connection, &database)
+    );
+    let dropped = statement(&server, sql).await;
+    server.close().await;
+
+    dropped
+}
+
+/// A connection to the server of `connection`, on a database that every server has, and the name
+/// of the database that `connection` uses. Returns `None` when `connection` isn't a URL.
+fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, String)>> {
+    let always_there = match connection.driver() {
+        Driver::Postgres => "postgres",
+        // Every MySQL and MariaDB account can open this database.
+        Driver::MySql | Driver::MariaDb => "information_schema",
+        Driver::Sqlite => return Ok(None),
+    };
+    let Source::Url(url) = &connection.configuration().source else {
+        return Ok(None);
+    };
+    let database = database_of(url).ok_or(Error::NotAUrl)?.to_owned();
+
+    let mut server = retarget(connection.configuration(), always_there)?;
+    server.read = None;
+    server.init_sql.clear();
+    server.max_connections = 1;
+
+    Ok(Some((db::manager().connect(server)?, database)))
+}
+
+fn quote(connection: &AnyConnection, database: &str) -> String {
+    match connection.driver() {
+        Driver::Postgres | Driver::Sqlite => format!("\"{}\"", database.replace('"', "\"\"")),
+        Driver::MySql | Driver::MariaDb => format!("`{}`", database.replace('`', "``")),
+    }
+}
+
+async fn statement(connection: &AnyConnection, sql: String) -> laravel::Result<()> {
+    connection
+        .query(AssertSqlSafe(sql))
+        .statement()
+        .await
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{database_of, with_database};
+
+    #[test]
+    fn a_server_url_gets_the_database() {
+        let swapped = |url| with_database(url, "tenant_acme");
+
+        assert_eq!(
+            swapped("postgres://app:secret@127.0.0.1:5432/portal").as_deref(),
+            Some("postgres://app:secret@127.0.0.1:5432/tenant_acme")
+        );
+        assert_eq!(
+            swapped("mysql://app@db/portal?ssl-mode=required").as_deref(),
+            Some("mysql://app@db/tenant_acme?ssl-mode=required")
+        );
+        assert_eq!(swapped("postgres://db"), None);
+        assert_eq!(swapped("portal"), None);
+    }
+
+    #[test]
+    fn a_sqlite_url_gets_a_file_beside_its_own() {
+        let swapped = |url| with_database(url, "tenant_acme").unwrap();
+
+        assert_eq!(swapped("sqlite::memory:"), "sqlite::memory:");
+        assert_eq!(
+            swapped("sqlite://db.sqlite?mode=memory&cache=shared"),
+            "sqlite://db.sqlite?mode=memory&cache=shared"
+        );
+        assert_eq!(
+            swapped("sqlite://database/database.sqlite"),
+            "sqlite://database/tenant_acme.sqlite?mode=rwc"
+        );
+        assert_eq!(
+            swapped("sqlite:app.db?mode=ro"),
+            "sqlite:tenant_acme.sqlite?mode=ro"
+        );
+        assert_eq!(
+            swapped("sqlite:///var/app.db?busy_timeout=5"),
+            "sqlite:///var/tenant_acme.sqlite?busy_timeout=5&mode=rwc"
+        );
+    }
+
+    #[test]
+    fn a_server_url_names_its_database() {
+        assert_eq!(
+            database_of("postgres://app@db:5432/portal?sslmode=require"),
+            Some("portal")
+        );
+        assert_eq!(database_of("postgres://app@db/"), None);
+        assert_eq!(database_of("postgres://app@db"), None);
     }
 }

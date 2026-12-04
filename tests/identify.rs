@@ -1,0 +1,321 @@
+mod common;
+
+use laravel::http::Request;
+use laravel::prelude::*;
+use laravel::testing::prelude::*;
+use laravel_tenantry::{
+    Resolver, Tenant, TenantryServiceProvider, by, id, require_central, require_tenant, tenant,
+    tenants,
+};
+use serde_json::json;
+
+async fn whoami() -> String {
+    id().unwrap_or_else(|_| "central".to_owned())
+}
+
+async fn name() -> laravel::Result<String> {
+    Ok(tenant().await?.get("name").unwrap_or_default())
+}
+
+async fn remember(request: Request) -> laravel::Result<&'static str> {
+    request.session()?.put("secret", whoami().await);
+    Ok("remembered")
+}
+
+async fn recall(request: Request) -> laravel::Result<String> {
+    Ok(request
+        .session()?
+        .get("secret")
+        .unwrap_or_else(|| "nothing".to_owned()))
+}
+
+fn web(route: &mut Router) {
+    route.get("/whoami", whoami);
+    route.get("/name", name);
+    route.get("/remember", remember);
+    route.get("/recall", recall);
+    route.get("/t/{tenant}/whoami", whoami);
+    route.middleware(require_tenant).group(|route| {
+        route.get("/tenant-only", whoami);
+    });
+    route.middleware(require_central).group(|route| {
+        route.get("/central-only", whoami);
+    });
+}
+
+fn api(route: &mut Router) {
+    route.get("/whoami", whoami);
+}
+
+/// An application that identifies tenants with `provider`, and has the tenants `acme` and `7`.
+fn app(provider: TenantryServiceProvider) -> Application {
+    common::configure()
+        .with_env("CENTRAL_DOMAINS", "app.test, Admin.App.test")
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .with_routing(|routing, _| {
+            routing.web(web).api(api);
+        })
+        .refresh_database()
+        .seed(async || {
+            tenants::create("acme")
+                .domain("acme.example.com")
+                .domain("acme")
+                .data(json!({ "name": "Acme" }))
+                .await?;
+            tenants::create(7).domain("seven.example.com").await?;
+            Ok(())
+        })
+        .create()
+}
+
+fn by_domain() -> Application {
+    app(TenantryServiceProvider::new().identify(by::domain()))
+}
+
+#[laravel::test(app = by_domain)]
+async fn a_domain_names_its_tenant(app: Application) {
+    let whoami = async |url: &str| app.get(url).await;
+
+    whoami("http://acme.example.com/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    whoami("http://ACME.example.com:8000/whoami")
+        .await
+        .assert_see("acme");
+    whoami("http://seven.example.com/api/whoami")
+        .await
+        .assert_ok()
+        .assert_see("7");
+    whoami("http://app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    whoami("http://admin.app.test/whoami")
+        .await
+        .assert_see("central");
+    whoami("http://nobody.example.com/whoami")
+        .await
+        .assert_not_found();
+    whoami("http://acme.app.test/whoami")
+        .await
+        .assert_not_found();
+    app.get("http://acme.example.com/name")
+        .await
+        .assert_ok()
+        .assert_see("Acme");
+}
+
+#[laravel::test(app = by_domain)]
+async fn routes_can_need_a_tenant_or_the_central_application(app: Application) {
+    app.get("http://acme.example.com/tenant-only")
+        .await
+        .assert_ok();
+    app.get("http://app.test/tenant-only")
+        .await
+        .assert_not_found();
+    app.get("http://app.test/central-only").await.assert_ok();
+    app.get("http://acme.example.com/central-only")
+        .await
+        .assert_not_found();
+}
+
+fn by_subdomain() -> Application {
+    app(TenantryServiceProvider::new().identify(by::subdomain()))
+}
+
+#[laravel::test(app = by_subdomain)]
+async fn a_subdomain_of_a_central_domain_names_its_tenant(app: Application) {
+    app.get("http://acme.app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("http://app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    app.get("http://nobody.app.test/whoami")
+        .await
+        .assert_not_found();
+    app.get("http://acme.example.com/whoami")
+        .await
+        .assert_not_found();
+    app.get("http://acme.eu.app.test/whoami")
+        .await
+        .assert_not_found();
+}
+
+fn by_domain_or_subdomain() -> Application {
+    app(TenantryServiceProvider::new().identify(by::domain_or_subdomain()))
+}
+
+#[laravel::test(app = by_domain_or_subdomain)]
+async fn a_domain_or_a_subdomain_names_its_tenant(app: Application) {
+    app.get("http://acme.app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("http://acme.example.com/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("http://app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    app.get("http://nobody.app.test/whoami")
+        .await
+        .assert_not_found();
+}
+
+fn by_path() -> Application {
+    app(TenantryServiceProvider::new().identify(by::path()))
+}
+
+#[laravel::test(app = by_path)]
+async fn a_route_parameter_names_its_tenant(app: Application) {
+    app.get("/t/acme/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("/t/7/whoami").await.assert_ok().assert_see("7");
+    app.get("/t/nobody/whoami").await.assert_not_found();
+    app.get("/whoami").await.assert_ok().assert_see("central");
+}
+
+fn by_request_data() -> Application {
+    app(TenantryServiceProvider::new().identify(by::request_data()))
+}
+
+#[laravel::test(app = by_request_data)]
+async fn request_data_names_its_tenant(app: Application) {
+    let header = app.get("/whoami?tenant=7").header("X-Tenant", "acme");
+    header.await.assert_ok().assert_see("acme");
+    app.get("/api/whoami?page=2&tenant=7")
+        .await
+        .assert_ok()
+        .assert_see("7");
+    let cookie = app
+        .get("/whoami")
+        .header("cookie", "theme=dark; tenant=acme");
+    cookie.await.assert_ok().assert_see("acme");
+    app.get("/whoami").await.assert_ok().assert_see("central");
+
+    app.get("/whoami?tenant=nobody").await.assert_not_found();
+    let unsafe_id = app.get("/whoami").header("X-Tenant", "x?host=evil.invalid");
+    unsafe_id
+        .await
+        .assert_not_found()
+        .assert_dont_see("evil.invalid");
+}
+
+/// The first resolver that finds a tenant wins.
+fn by_origin_then_query() -> Application {
+    let provider = TenantryServiceProvider::new()
+        .identify(by::origin())
+        .identify(by::query("org"));
+
+    app(provider)
+}
+
+#[laravel::test(app = by_origin_then_query)]
+async fn resolvers_run_in_order(app: Application) {
+    let origin = |origin| app.get("/api/whoami?org=7").header("origin", origin);
+
+    origin("https://acme.example.com:8443")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    origin("https://app.test").await.assert_ok().assert_see("7");
+    origin("null").await.assert_ok().assert_see("7");
+    origin("https://nobody.example.com")
+        .await
+        .assert_not_found();
+    app.get("/api/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+}
+
+struct ByApiKey;
+
+impl Resolver for ByApiKey {
+    async fn resolve(&self, request: &Request) -> laravel::Result<Option<Tenant>> {
+        let Some((tenant, _secret)) = request
+            .header("x-api-key")
+            .and_then(|key| key.split_once('.'))
+        else {
+            return Ok(None);
+        };
+
+        tenants::find_or_fail(tenant).await.map(Some)
+    }
+}
+
+fn by_api_key() -> Application {
+    app(TenantryServiceProvider::new().identify(ByApiKey))
+}
+
+#[laravel::test(app = by_api_key)]
+async fn an_application_can_write_a_resolver(app: Application) {
+    let key = |key| app.get("/api/whoami").header("x-api-key", key);
+
+    key("acme.s3cret").await.assert_ok().assert_see("acme");
+    key("nobody.s3cret").await.assert_not_found();
+    key("malformed").await.assert_ok().assert_see("central");
+}
+
+#[laravel::test(app = by_request_data)]
+async fn a_session_stays_with_its_tenant(app: Application) {
+    let acme = app.get("/remember?tenant=acme").await;
+
+    let recall = |url| app.get(url).with_cookies_from(&acme);
+    recall("/recall?tenant=acme")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    recall("/recall?tenant=7")
+        .await
+        .assert_ok()
+        .assert_see("nothing");
+    recall("/recall").await.assert_ok().assert_see("nothing");
+
+    let central = app.get("/remember").await;
+    let recall = |url| app.get(url).with_cookies_from(&central);
+    recall("/recall").await.assert_ok().assert_see("central");
+    recall("/recall?tenant=acme")
+        .await
+        .assert_ok()
+        .assert_see("nothing");
+}
+
+/// Without `CENTRAL_DOMAINS`, the host of `APP_URL` is the central domain.
+fn with_the_app_url() -> Application {
+    common::configure()
+        .with_env("APP_URL", "https://Portal.test:8443")
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().identify(by::subdomain()));
+        })
+        .with_routing(|routing, _| {
+            routing.web(web);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_the_app_url)]
+async fn the_app_url_is_the_central_domain(app: Application) -> laravel::Result<()> {
+    tenants::create("acme").domain("acme").await?;
+
+    app.get("http://portal.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    app.get("http://acme.portal.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    Ok(())
+}

@@ -2,12 +2,12 @@
 
 Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework).
 
-`laravel_tenantry::run` runs work as a tenant, such as the rest of a request. A tenant's data can live in the application's database, in a database of its own, or in both.
+Tenantry finds the tenant of each request and runs the request as that tenant. A tenant's data can live in the application's database, in a database of its own, or in both.
 
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
-- **A database for each tenant.** Inside `run`, the tenant's database is the default connection.
+- **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-Tested with `laravel-rust` 0.1.2 and 0.1.5, on SQLite.
+It needs `laravel-rust` 0.2. Its tests run on SQLite, and a test application runs it on PostgreSQL. The MySQL and MariaDB code has no test yet.
 
 ## Installation
 
@@ -16,45 +16,146 @@ Tested with `laravel-rust` 0.1.2 and 0.1.5, on SQLite.
 laravel-tenantry = { path = "../laravel-tenantry" }
 ```
 
-Register the provider in `src/app.rs`:
+Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 
 ```rust
-use laravel_tenantry::TenantryServiceProvider;
+use laravel_tenantry::{TenantryServiceProvider, by};
+
+laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
 
 Application::configure()
     .with_providers(|providers| {
-        providers.add(TenantryServiceProvider::new().tenant_table("projects"));
+        providers.add(
+            TenantryServiceProvider::new()
+                .identify(by::domain())                 // find the tenant of each request
+                .tenant_database(tenant_migrations())   // a database for each tenant
+                .tenant_table("projects"),              // a shared table with a `tenant_id`
+        );
     })
 ```
 
+With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
+
+An application that calls only `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
+
 ## Running work as a tenant
 
-Tenantry doesn't decide who the tenant is. Your application does, usually in a middleware, and then runs the rest of the request as that tenant. A tenant ID is a string or an integer.
+`run` takes a tenant ID and a closure, and runs the closure's work as that tenant. `central` runs work that spans tenants, such as an admin report. The innermost `run` or `central` decides.
 
 ```rust
-/// Runs the request as the tenant that its subdomain names, such as `acme` in `acme.example.com`.
-#[middleware]
-pub async fn identify_tenant(request: Request, next: Next) -> laravel::Result<Response> {
-    let slug = request.host().split('.').next().unwrap_or_default().to_owned();
-    let tenant = Tenant::query().filter(Tenant::slug.eq(slug)).first_or_fail().await?;
+use laravel_tenantry::{central, run};
 
-    Ok(laravel_tenantry::run(tenant.id, next.run(request)).await)
+let projects = run("acme", || Project::ours().get()).await?;
+let total = central(|| Project::query().count()).await?;
+```
+
+A tenant ID is a string or an integer. It has 1 to 63 letters, digits, `-`, or `_`, because it names a database. `run` panics on any other ID.
+
+Inside a tenant:
+
+- `laravel_tenantry::id::<String>()?` returns the tenant's ID. `id::<i64>()?` parses it.
+- `laravel_tenantry::tenant().await?` returns the tenant's row: its `id`, its `data`, and its `domains`.
+
+Outside a tenant, both return an error.
+
+The tenant belongs to the work that you give to `run`, so two requests on one thread stay apart. `laravel::task::spawn` keeps the tenant's database, but loses the tenant's ID. `laravel_tenantry::spawn` keeps both.
+
+## Finding the tenant of a request
+
+`identify` adds one middleware to the `web` and `api` groups. Call it once for each resolver. The resolvers run in the order of the calls, and the first one that finds a tenant wins.
+
+| Resolver | Reads |
+| --- | --- |
+| `by::domain()` | The host, such as `acme.example.com`. The `domains` table holds the host. |
+| `by::subdomain()` | The first label of a host one level below a central domain, such as `acme`. The `domains` table holds the label. |
+| `by::domain_or_subdomain()` | The label for a host below a central domain. The host for any other host. |
+| `by::path()` | The route parameter `tenant`, as in `/{tenant}/projects`. |
+| `by::route(name)` | The route parameter `name`, in the path or the domain of the route. |
+| `by::request_data()` | The header `X-Tenant`, then the query parameter `tenant`, then the cookie `tenant`. |
+| `by::header(name)`, `by::query(name)`, `by::cookie(name)` | One of those, with your name. |
+| `by::origin()` | The host of the `Origin` header. |
+
+The host resolvers match a domain. The others read a tenant ID.
+
+- A request that names a tenant that doesn't exist gets a 404.
+- A request that names no tenant runs in `central`.
+- The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
+
+Put `require_tenant` on the routes of the tenants, and `require_central` on the routes of the application itself. Each one answers the other kind of request with a 404.
+
+```rust
+use laravel_tenantry::require_tenant;
+
+route.middleware(require_tenant).group(|route| {
+    route.get("/dashboard", dashboard::show);
+});
+```
+
+For any other way, write a resolver:
+
+```rust
+use laravel_tenantry::{Resolver, Tenant, tenants};
+
+struct ByApiKey;
+
+impl Resolver for ByApiKey {
+    async fn resolve(&self, request: &Request) -> laravel::Result<Option<Tenant>> {
+        let Some((tenant, _secret)) = request.header("x-api-key").and_then(|key| key.split_once('.')) else {
+            return Ok(None);
+        };
+
+        tenants::find_or_fail(tenant).await.map(Some)
+    }
 }
 ```
 
-Inside `run`, `laravel_tenantry::id::<i64>()?` returns the tenant's ID. Outside `run`, it returns an error.
+Things to know:
 
-`laravel_tenantry::central` runs work that spans tenants, such as an admin report. The innermost `run` or `central` decides.
+- The client chooses a header, a query parameter, a cookie, and the `Origin` header. Check that your user belongs to the tenant.
+- With a host resolver, the application trusts every host. A host without a tenant gets a 404.
+- `by::cookie` reads the cookie before the framework decrypts it. Keep that cookie out of encryption with `EncryptCookies::except`.
+- With `by::path`, each handler under `/{tenant}` still receives the `tenant` parameter, and each URL that you build needs it.
+- A session stays with the tenant that started it. On another tenant, it starts again empty, so its user is a guest there. When you add Tenantry to a running application, each session that exists is logged out once.
+
+## The tenants
+
+`laravel_tenantry::tenants` reads and writes the `tenants` and `domains` tables. They are always in the application's own database.
 
 ```rust
-let total = laravel_tenantry::central(Project::query().count()).await?;
+use laravel_tenantry::tenants;
+
+let acme = tenants::create("acme")
+    .domain("acme.example.com")
+    .data(json!({ "name": "Acme", "plan": "pro" }))
+    .await?;
+
+let name: Option<String> = acme.get("name");
+
+tenants::all().await?;
+tenants::find("acme").await?;                    // Option<Tenant>
+tenants::find_or_fail("acme").await?;            // a 404 without the tenant
+tenants::for_domain("acme.example.com").await?;  // Option<Tenant>
+tenants::delete("acme").await?;
 ```
 
-The tenant belongs to the future that you give to `run`, so two requests on one thread stay apart. It doesn't follow work into a spawned task. Call `run` again in the task.
+`data` is a JSON column for what your application keeps about a tenant.
+
+With a tenant database, `create` also creates the database and migrates it. A tenant whose database can't be built isn't kept. `delete` also drops the database.
+
+`create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. Write a listener to give a new tenant its first user or its default data:
+
+```rust
+#[listener]
+pub async fn add_the_first_user(event: Event<TenantCreated>) -> laravel::Result<()> {
+    run(&event.tenant.id, || User::factory().create()).await?;
+
+    Ok(())
+}
+```
 
 ## One database
 
-Give each tenant table a `tenant_id` column, and name the table with `tenant_table`. The tenants table itself isn't a tenant table.
+Give each tenant table a `tenant_id` column, and name the table with `tenant_table`. The `tenants` table itself isn't a tenant table.
 
 ### Queries
 
@@ -74,13 +175,14 @@ let project = Project::ours().find_or_fail(id).await?;
 
 In `central`, `scope` matches every row. Outside both `run` and `central`, it matches no row.
 
-`scope` reads the tenant when you call it, so build the query inside `run`:
+`scope` reads the tenant when you call it. `run` calls its closure inside the tenant, so build the query in the closure:
 
 ```rust
-// The argument runs before `run` does, so `scope` sees no tenant, and the query fails.
-run(tenant.id, Project::ours().get()).await;
+run(tenant.id, || Project::ours().get()).await?;
 
-run(tenant.id, async { Project::ours().get().await }).await;
+// This query was built before `run`, so `scope` saw no tenant, and the query fails.
+let query = Project::ours();
+run(tenant.id, || query.get()).await?;
 ```
 
 ### Relationships
@@ -129,29 +231,67 @@ pub async fn show(Params(id): Params<i64>) -> laravel::Result<Json<Project>> {
 
 ## A database for each tenant
 
-Describe the databases with `tenant_database`. It takes the migrations that build a tenant's database, and a function from a tenant's ID to its connection.
+`tenant_database` takes the migrations that build a tenant's database. Keep them in a folder of their own, apart from the application's migrations.
 
 ```rust
-TenantryServiceProvider::new().tenant_database(
-    laravel::db::migrations!("database/migrations/tenant"),
-    |tenant| ConnectionConfig::new(format!("sqlite://storage/tenants/{tenant}.sqlite?mode=rwc")),
-)
+laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+
+TenantryServiceProvider::new().tenant_database(tenant_migrations())
 ```
 
-Inside `run`, the default connection is the tenant's database, so `Note::query()` needs no condition. Inside `central`, it is the application's own database. `laravel::task::spawn` keeps the connection of the code that calls it.
+Inside a tenant, the default connection is the tenant's database, so `Note::query()` needs no condition. Inside `central`, it is the application's own database.
 
-`laravel_tenantry::migrate(tenant.id).await?` runs the pending tenant migrations on one tenant's database. Call it when you create a tenant. After you add a tenant migration, run the command for each tenant:
+A tenant uses the application's own connection, with the database `tenant_` and its ID, such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. The application's connection must be a URL, as `DATABASE_URL` is. With SQLite, a tenant gets the file `tenant_acme.sqlite` beside the application's file.
 
-```sh
-laravel tenants:migrate acme globex
+For a database on another server, or with its own credentials, give the connection yourself:
+
+```rust
+TenantryServiceProvider::new()
+    .tenant_database(tenant_migrations())
+    .tenant_connection(|tenant| {
+        let host: String = tenant.get("database_host").unwrap_or("db".to_owned());
+        ConnectionConfig::new(format!("postgres://app@{host}/tenant_{}", tenant.id))
+    })
 ```
 
 Things to know:
 
-- The ID goes into the connection, so only pass IDs that your application made or checked.
-- The database must exist before `migrate` runs. SQLite creates its file when the URL ends in `?mode=rwc`.
-- A tenant's connection stays open once `run` has used it. Give it a small `max_connections` when you have many tenants.
-- The database cache, queue, and session use the default connection unless you name one. Set `DB_CACHE_CONNECTION`, `DB_QUEUE_CONNECTION`, and `SESSION_CONNECTION` to the application's own connection.
+- An unused connection to a tenant's database closes after 60 seconds. A connection from `tenant_connection` keeps its own `idle_timeout`.
+- The queue's jobs, its failed jobs, its batches, and the workflow runs stay in the application's database. Set `DB_QUEUE_CONNECTION` and its siblings only for another choice.
+- Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
+- Sessions and the database cache follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
+- A tenant ID that reaches `run` must come from the `tenants` table or from your code. Identification only passes IDs from the table.
+
+## Commands
+
+```sh
+laravel tenants:list
+laravel tenants:migrate                # every tenant
+laravel tenants:migrate acme globex
+laravel tenants:seed                   # the default seeder, as every tenant
+laravel tenants:seed demo --tenants=acme,globex
+```
+
+`tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code.
+
+A tenant that fails doesn't stop the others. The command then names the tenants that failed, and exits with 1. In production, `tenants:seed` asks first, unless you pass `--force`.
+
+## Cache, files, and URLs
+
+The framework's cache, disks, and URL builder don't know about tenants. These helpers keep a tenant's values apart. Outside a tenant, `key` and `path` return their argument.
+
+```rust
+use laravel_tenantry::{key, path, tenant};
+
+cache::put(&key("greeting"), "hello", 10.minutes()).await?;   // "tenant:acme:greeting"
+photo.store(path("photos")).await?;                           // "tenants/acme/photos"
+
+// In a job or a command, `route!` builds from `APP_URL`, which no tenant serves.
+let link = route!(invoices::show, invoice.id)?;
+let link = tenant().await?.url(&link);                        // Some("https://acme.example.com/invoices/5")
+```
+
+`Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
 
 ## Queued jobs
 
@@ -160,13 +300,13 @@ A job doesn't get the tenant of the code that dispatches it. Give the job the te
 ```rust
 #[derive(Queueable)]
 pub struct ArchiveProjects {
-    pub tenant_id: i64,
+    pub tenant_id: String,
 }
 
 #[job]
 impl ArchiveProjects {
     async fn handle(self) -> laravel::Result<()> {
-        laravel_tenantry::run(self.tenant_id, async {
+        laravel_tenantry::run(self.tenant_id, async || {
             Project::ours().update().name("Archived").await?;
 
             Ok(())
@@ -180,23 +320,30 @@ A job that runs inline, as the `sync` queue connection does in tests, does inher
 
 ## Testing
 
-Create tenant data inside `run`, and send requests as the tenant:
+Create a tenant, create its data inside `run`, and send requests to its domain:
 
 ```rust
-let acme = Tenant::factory().create().await?;
-let anvil = run(acme.id, Project::factory().create()).await?;
+tenants::create("acme").domain("acme.test").await?;
+let anvil = run("acme", || Project::factory().create()).await?;
 
-app.get("/api/projects")
-    .header("host", format!("{}.example.test", acme.slug))
+app.get("http://acme.test/api/projects")
     .await
     .assert_ok()
     .assert_json_count(1);
 ```
 
-The framework's database assertions read the table without a tenant, so run them in `central`:
+With a tenant database, `create` builds the database once, and it stays between test runs. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
+
+Point a database assertion at the tenant's connection, which is `tenant_` and the ID:
 
 ```rust
-central(app.assert_database_count("projects", 1)).await;
+app.assert_database_count("notes", 1).connection("tenant_acme").await;
+```
+
+With one database, the framework's assertions read a tenant table without a tenant, so run them in `central`:
+
+```rust
+central(|| app.assert_database_count("projects", 1)).await;
 ```
 
 ## Limits
@@ -205,5 +352,20 @@ central(app.assert_database_count("projects", 1)).await;
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - The guard doesn't see queries that you send through SQLx directly.
 - The tenant column is `tenant_id`, and the key column is `id`.
-- A tenant's connection is never closed while the application runs.
-- Tenantry uses two framework APIs that the framework doesn't document: `DatabaseManager::before_executing` for the guard, and the `Migrator` of `laravel-rust-database` for `migrate`. A framework release can change them.
+- The registry has no update function. Change a tenant's `data` or domains with a query in `central`.
+- A deleted tenant's files and cache values stay. Remove them in a `TenantDeleted` listener.
+
+### Framework limits
+
+Tenantry can't close these gaps. Each one needs a change in the framework.
+
+| What is missing in the framework | Result |
+| --- | --- |
+| A hook around every job, or at dispatch. | A job carries its tenant ID and calls `run`. |
+| A cache prefix or a disk root that can change for each request. | You call `key` and `path` yourself. |
+| A URL root outside a request other than `APP_URL`. | You call `Tenant::url` in jobs and commands. |
+| A session store that deletes a user's other sessions for one tenant only. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
+| Migrations that roll back. | No `tenants:rollback`. |
+| A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
+| A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
+| A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |
