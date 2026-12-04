@@ -19,6 +19,7 @@ mod commands;
 mod database;
 mod guard;
 mod identify;
+pub mod impersonation;
 mod registry;
 mod tenant;
 
@@ -38,12 +39,14 @@ use self::guard::Guard;
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant};
 pub use self::registry::{Tenant, TenantCreated, TenantDeleted, tenant};
-pub use self::tenant::{central, id, key, path, run, scope, spawn};
+pub use self::tenant::{central, channel, id, is, key, path, run, scope, spawn};
 
 /// The tenants that the application knows. They live in the `tenants` and `domains` tables of
 /// the application's own database, which Tenantry's migration creates.
 pub mod tenants {
-    pub use crate::registry::{Create, all, create, delete, find, find_or_fail, for_domain};
+    pub use crate::registry::{
+        Create, all, create, delete, down, find, find_or_fail, for_domain, up,
+    };
 }
 
 laravel::db::migrations!(fn registry_migrations = "database/migrations");
@@ -202,6 +205,8 @@ impl ServiceProvider for TenantryServiceProvider {
             app.migrations().add(registry_migrations());
             app.commands().add::<commands::List>();
             app.commands().add::<commands::Seed>();
+            app.commands().add::<commands::Down>();
+            app.commands().add::<commands::Up>();
         }
         if self.tenancy.database.is_some() {
             app.commands().add::<commands::Migrate>();
@@ -281,6 +286,15 @@ pub enum Error {
     #[error("the request is for a tenant that doesn't exist")]
     #[status(404)]
     Unidentified,
+    /// A request is for a tenant that is [down](tenants::down) for maintenance.
+    #[error("the tenant is down for maintenance")]
+    #[status(503)]
+    Down,
+    /// [`impersonation::finish`] got a token that doesn't exist, that expired, that was used, or
+    /// that is for another tenant.
+    #[error("the impersonation token isn't valid")]
+    #[status(403)]
+    InvalidImpersonation,
     /// [`tenants::create`] got the ID of a tenant that exists.
     #[error("the tenant `{id}` already exists")]
     #[status(409)]

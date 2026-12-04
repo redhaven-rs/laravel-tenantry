@@ -319,3 +319,25 @@ async fn the_app_url_is_the_central_domain(app: Application) -> laravel::Result<
         .assert_see("acme");
     Ok(())
 }
+
+#[laravel::test(app = by_domain)]
+async fn a_tenant_that_is_down_gets_a_503(app: Application) -> laravel::Result<()> {
+    tenants::down("acme").await?;
+
+    app.get("http://acme.example.com/whoami")
+        .await
+        .assert_status(503);
+    app.get("http://acme.example.com/api/whoami")
+        .await
+        .assert_status(503);
+    app.get("http://seven.example.com/whoami").await.assert_ok();
+    app.get("http://app.test/whoami").await.assert_ok();
+    // Jobs and commands still reach the tenant.
+    assert_eq!(laravel_tenantry::run("acme", whoami).await, "acme");
+    assert!(tenants::find_or_fail("acme").await?.down);
+
+    tenants::up("acme").await?;
+
+    app.get("http://acme.example.com/whoami").await.assert_ok();
+    Ok(())
+}

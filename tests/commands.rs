@@ -157,3 +157,37 @@ async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<
     app.command("tenants:seed missing").await.assert_failed();
     Ok(())
 }
+
+#[laravel::test(app = app)]
+async fn down_and_up_change_the_tenants_that_they_name(app: Application) -> laravel::Result<()> {
+    tenants::create("acme").await?;
+    tenants::create("globex").await?;
+    let down = async || {
+        let tenants = tenants::all().await?;
+        Ok::<_, laravel::Error>(tenants.iter().map(|tenant| tenant.down).collect::<Vec<_>>())
+    };
+
+    app.command("tenants:down acme")
+        .await
+        .assert_successful()
+        .assert_output_contains("Tenant `acme`: down.");
+    assert_eq!(down().await?, [true, false]);
+    app.command("tenants:list")
+        .await
+        .assert_output_contains("down");
+
+    app.command("tenants:down").await.assert_successful();
+    assert_eq!(down().await?, [true, true]);
+
+    app.command("tenants:up")
+        .await
+        .assert_successful()
+        .assert_output_contains("Tenant `globex`: up.");
+    assert_eq!(down().await?, [false, false]);
+
+    app.command("tenants:down nobody")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("the tenant `nobody` doesn't exist");
+    Ok(())
+}

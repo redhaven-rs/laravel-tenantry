@@ -4,7 +4,7 @@ use common::{Project, User, assert_stopped, names, seed};
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, central, id, key, path, run, scope};
+use laravel_tenantry::{Error, central, channel, id, is, key, path, run, scope};
 
 /// The names of the current tenant's projects.
 async fn ours() -> laravel::Result<Vec<String>> {
@@ -255,4 +255,24 @@ async fn key_and_path_belong_to_the_tenant(_app: Application) {
     assert_eq!(central(|| async { key("settings") }).await, "settings");
     assert_eq!(key("settings"), "settings");
     assert_eq!(path("photos"), "photos");
+}
+
+#[laravel::test(app = common::create)]
+async fn a_channel_belongs_to_the_tenant(_app: Application) {
+    assert_eq!(
+        run("acme", || async { channel("orders.5") }).await,
+        "tenants.acme.orders.5"
+    );
+    assert_eq!(central(|| async { channel("orders.5") }).await, "orders.5");
+    assert_eq!(channel("orders.5"), "orders.5");
+}
+
+#[laravel::test(app = common::create)]
+async fn is_checks_the_tenant_that_the_work_runs_as(_app: Application) {
+    assert!(run("acme", || async { is("acme") }).await);
+    assert!(run(7, || async { is(7) && is("7") }).await);
+
+    assert!(!run("acme", || async { is("globex") }).await);
+    assert!(!central(|| async { is("acme") }).await);
+    assert!(!is("acme"));
 }

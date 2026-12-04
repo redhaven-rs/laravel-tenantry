@@ -57,10 +57,53 @@ impl List {
             return Ok(());
         }
 
-        let rows = tenants
-            .iter()
-            .map(|tenant| [tenant.id.clone(), tenant.domains.join(", ")]);
-        console.table(["ID", "Domains"], rows);
+        let rows = tenants.iter().map(|tenant| {
+            let status = if tenant.down { "down" } else { "up" };
+            [
+                tenant.id.clone(),
+                tenant.domains.join(", "),
+                status.to_owned(),
+            ]
+        });
+        console.table(["ID", "Domains", "Status"], rows);
+        Ok(())
+    }
+}
+
+/// Take tenants down for maintenance. Each request for them gets a 503.
+#[derive(clap::Parser)]
+#[command(name = "tenants:down")]
+pub(crate) struct Down {
+    /// The IDs of the tenants to take down. Without an ID, the command takes every tenant down.
+    tenants: Vec<String>,
+}
+
+#[laravel::console::command]
+impl Down {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        for tenant in chosen(&self.tenants).await? {
+            registry::down(&tenant.id).await?;
+            console.line(format!("Tenant `{}`: down.", tenant.id));
+        }
+        Ok(())
+    }
+}
+
+/// Bring tenants back from maintenance.
+#[derive(clap::Parser)]
+#[command(name = "tenants:up")]
+pub(crate) struct Up {
+    /// The IDs of the tenants to bring back. Without an ID, the command brings every tenant back.
+    tenants: Vec<String>,
+}
+
+#[laravel::console::command]
+impl Up {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        for tenant in chosen(&self.tenants).await? {
+            registry::up(&tenant.id).await?;
+            console.line(format!("Tenant `{}`: up.", tenant.id));
+        }
         Ok(())
     }
 }

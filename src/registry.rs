@@ -22,6 +22,8 @@ pub struct Tenant {
     pub data: Value,
     /// The domains that serve the tenant, oldest first.
     pub domains: Vec<String>,
+    /// Whether the tenant is [down](down) for maintenance.
+    pub down: bool,
 }
 
 impl Tenant {
@@ -167,6 +169,7 @@ struct Row {
     id: String,
     #[db(json)]
     data: Value,
+    down: bool,
     domain: Option<String>,
 }
 
@@ -175,7 +178,12 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
     let rows = central(|| {
         db::table("tenants")
             .left_join("domains", col("domains.tenant_id").eq(col("tenants.id")))
-            .select(["tenants.id", "tenants.data", "domains.domain"])
+            .select([
+                "tenants.id",
+                "tenants.data",
+                "tenants.down",
+                "domains.domain",
+            ])
             .filter(db::all(filter))
             .order_by("tenants.id")
             .order_by("domains.id")
@@ -190,6 +198,7 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
                 id: row.id,
                 data: row.data,
                 domains: Vec::new(),
+                down: row.down,
             });
         }
         if let (Some(tenant), Some(domain)) = (tenants.last_mut(), row.domain) {
@@ -253,6 +262,7 @@ impl Create {
             id: self.id,
             data: self.data,
             domains: self.domains,
+            down: false,
         };
 
         // The row comes first, so that two requests can't build one tenant at the same time.
@@ -319,10 +329,12 @@ async fn insert(tenant: &Tenant) -> laravel::Result<()> {
 
 async fn remove(id: &str) -> laravel::Result<()> {
     db::transaction(async |_| {
-        db::table("domains")
-            .filter(col("tenant_id").eq(id))
-            .delete()
-            .await?;
+        for table in ["domains", "tenant_impersonations"] {
+            db::table(table)
+                .filter(col("tenant_id").eq(id))
+                .delete()
+                .await?;
+        }
         db::table("tenants")
             .filter(col("id").eq(id))
             .delete()
@@ -347,6 +359,38 @@ pub async fn delete(id: &str) -> laravel::Result<()> {
     central(|| remove(id)).await?;
     database::destroy(&Id::new(id)?, &tenant).await?;
     TenantDeleted { tenant }.dispatch().await
+}
+
+/// Takes the tenant with the ID `id` down for maintenance. Each request for the tenant then gets a
+/// 503, until [`up`] brings the tenant back. [`run`](crate::run) still works, so jobs and commands
+/// still reach the tenant.
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, or when the query fails.
+pub async fn down(id: &str) -> laravel::Result<()> {
+    set_down(id, true).await
+}
+
+/// Brings the tenant with the ID `id` back from [maintenance](down).
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, or when the query fails.
+pub async fn up(id: &str) -> laravel::Result<()> {
+    set_down(id, false).await
+}
+
+async fn set_down(id: &str, down: bool) -> laravel::Result<()> {
+    // MySQL counts no row for an update that changes nothing, so the count can't find the tenant.
+    known(id.to_owned()).await?;
+    central(|| {
+        db::table("tenants")
+            .filter(col("id").eq(id))
+            .update(values! { down: down })
+    })
+    .await?;
+    Ok(())
 }
 
 /// Runs `work` as `tenant`, which the caller already read, so that [`tenant`] needs no query.

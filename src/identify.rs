@@ -262,7 +262,7 @@ fn query(request: &Request, name: &str) -> Option<String> {
 }
 
 /// Runs the request as the tenant that the first resolver finds. A request for which no resolver
-/// finds a tenant runs in [`central`].
+/// finds a tenant runs in [`central`]. A request for a tenant that is down gets a 503.
 #[middleware]
 pub(crate) async fn identify(request: Request, next: Next) -> laravel::Result<Response> {
     let config = laravel::config();
@@ -272,6 +272,9 @@ pub(crate) async fn identify(request: Request, next: Next) -> laravel::Result<Re
 
     for resolver in resolvers.unwrap_or_default() {
         if let Some(tenant) = resolver.resolve(&request).await? {
+            if tenant.down {
+                return Err(Error::Down.into());
+            }
             return registry::run(tenant, || next.run(request)).await;
         }
     }

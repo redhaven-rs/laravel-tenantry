@@ -203,6 +203,47 @@ pub fn path(path: impl AsRef<str>) -> String {
     }
 }
 
+/// Returns `name` as a broadcast channel of the current tenant, such as `tenants.acme.orders.5`.
+/// One broadcast server carries the channels of every tenant, so each channel of a tenant needs
+/// this call, or a `tenants.{tenant_id}.` prefix in the event's `broadcast` attribute.
+///
+/// ```no_run
+/// # async fn example(export_id: i64) -> laravel::Result<()> {
+/// use laravel::broadcast;
+/// use laravel_tenantry::channel;
+/// use serde_json::json;
+///
+/// broadcast::private(channel(format!("exports.{export_id}")))
+///     .send("export.progress", json!({ "percent": 75 }))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Register the channel as `tenants.{tenant}.exports.{export}`, and check the tenant with [`is`]
+/// in its callback. Outside a tenant, it returns `name`.
+#[must_use]
+pub fn channel(name: impl AsRef<str>) -> String {
+    match current() {
+        Ok(id) => format!("tenants.{id}.{}", name.as_ref()),
+        Err(_) => name.as_ref().to_owned(),
+    }
+}
+
+/// Returns whether the current work runs as the tenant with the ID `tenant`. Use it to check a
+/// tenant ID that the client sent, such as the `{tenant}` of a broadcast channel.
+///
+/// ```no_run
+/// # use laravel::routing::Params;
+/// async fn exports(Params((tenant, _export)): Params<(String, i64)>) -> bool {
+///     laravel_tenantry::is(&tenant)
+/// }
+/// ```
+#[must_use]
+pub fn is(tenant: impl ToString) -> bool {
+    current().is_ok_and(|id| id.as_str() == tenant.to_string())
+}
+
 /// Returns the ID of the tenant the current work [runs](run) as.
 ///
 /// ```no_run

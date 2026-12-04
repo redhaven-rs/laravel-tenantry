@@ -120,6 +120,7 @@ async fn a_url_is_on_the_first_domain_of_the_tenant(_app: Application) {
         id: "acme".to_owned(),
         data: json!({}),
         domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+        down: false,
     };
     let acme = tenant(&["acme.test", "acme.example.com"]);
 

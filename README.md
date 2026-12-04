@@ -138,7 +138,7 @@ tenants::for_domain("acme.example.com").await?;  // Option<Tenant>
 tenants::delete("acme").await?;
 ```
 
-`data` is a JSON column for what your application keeps about a tenant.
+`data` is a JSON column for what your application keeps about a tenant. The framework has one configuration for the application, so keep a tenant's own settings here.
 
 With a tenant database, `create` also creates the database and migrates it. A tenant whose database can't be built isn't kept. `delete` also drops the database.
 
@@ -152,6 +152,44 @@ pub async fn add_the_first_user(event: Event<TenantCreated>) -> laravel::Result<
     Ok(())
 }
 ```
+
+### Maintenance
+
+`tenants::down` takes one tenant down for maintenance. Each request for that tenant then gets a 503. `tenants::up` brings the tenant back.
+
+```rust
+tenants::down("acme").await?;
+tenants::up("acme").await?;
+```
+
+`run` still works for a tenant that is down. So a job or a command can migrate or repair the tenant in that time. `Tenant::down` holds the state.
+
+## Impersonation
+
+A user of the central application can log in as a user of a tenant, without that user's password. The central application makes a token and sends its user to the tenant. The tenant trades the token for the user to log in.
+
+```rust
+use laravel_tenantry::{impersonation, tenants};
+
+/// On the central application: send the admin to the tenant, as the user.
+pub async fn store(Params((tenant, user_id)): Params<(String, i64)>) -> laravel::Result<Redirect> {
+    let token = impersonation::start(&tenant, user_id, "/dashboard").await?;
+    let tenant = tenants::find_or_fail(&tenant).await?;
+
+    Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}")).unwrap_or_default()))
+}
+
+/// On the tenant: log the user in.
+pub async fn show(Params(token): Params<String>, auth: Auth<User>) -> laravel::Result<Redirect> {
+    let impersonation = impersonation::finish(&token).await?;
+    let user = User::find_or_fail(impersonation.user_id.parse::<i64>()?).await?;
+    auth.login(&user).await?;
+
+    Ok(Redirect::to(impersonation.redirect))
+}
+```
+
+A token works once, for 60 seconds, and only on the tenant that it was made for. Any other use gets a 403. Tenantry doesn't check who may impersonate, so protect the route that calls `start`.
 
 ## One database
 
@@ -270,20 +308,25 @@ laravel tenants:migrate                # every tenant
 laravel tenants:migrate acme globex
 laravel tenants:seed                   # the default seeder, as every tenant
 laravel tenants:seed demo --tenants=acme,globex
+laravel tenants:down acme              # each request for the tenant gets a 503
+laravel tenants:up acme
 ```
 
 `tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code.
 
 A tenant that fails doesn't stop the others. The command then names the tenants that failed, and exits with 1. In production, `tenants:seed` asks first, unless you pass `--force`.
 
-## Cache, files, and URLs
+Without an ID, `tenants:down` and `tenants:up` change every tenant.
 
-The framework's cache, disks, and URL builder don't know about tenants. These helpers keep a tenant's values apart. Outside a tenant, `key` and `path` return their argument.
+## Cache, Redis, files, and URLs
+
+The framework's cache, Redis connections, disks, and URL builder don't know about tenants. These helpers keep a tenant's values apart. Outside a tenant, `key` and `path` return their argument.
 
 ```rust
 use laravel_tenantry::{key, path, tenant};
 
 cache::put(&key("greeting"), "hello", 10.minutes()).await?;   // "tenant:acme:greeting"
+redis::incr(key("visits"), 1).await?;                         // "tenant:acme:visits"
 photo.store(path("photos")).await?;                           // "tenants/acme/photos"
 
 // In a job or a command, `route!` builds from `APP_URL`, which no tenant serves.
@@ -292,6 +335,49 @@ let link = tenant().await?.url(&link);                        // Some("https://a
 ```
 
 `Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
+
+Use `key` for each value in a store that the tenants share: a cache entry, a Redis key, a lock, or a rate limiter's key. The cache and the sessions in a tenant's own database need no `key`.
+
+## Broadcast channels
+
+One broadcast server carries the channels of every tenant. A channel named `orders.5` is the same channel for each tenant. So put the tenant in the name of each channel of a tenant.
+
+An event names its channels from its fields. Give it the tenant's ID:
+
+```rust
+#[derive(Event)]
+#[event(broadcast(private = "tenants.{tenant_id}.orders.{order_id}"))]
+pub struct OrderShipped {
+    pub tenant_id: String,
+    pub order_id: i64,
+}
+
+OrderShipped { tenant_id: laravel_tenantry::id()?, order_id }.dispatch().await?;
+```
+
+`channel` builds the same name for a one-off broadcast, or for the browser:
+
+```rust
+use laravel_tenantry::channel;
+
+broadcast::private(channel(format!("exports.{export_id}")))   // "tenants.acme.exports.9"
+    .send("export.progress", json!({ "percent": 75 }))
+    .await?;
+```
+
+Register the channel with a `{tenant}` parameter, and check it with `is` in the callback:
+
+```rust
+pub fn routes(channel: &mut Channels) {
+    channel.private("tenants.{tenant}.orders.{order}", order);
+}
+
+async fn order(Params((tenant, order)): Params<(String, i64)>, user: Authenticated<User>) -> laravel::Result<bool> {
+    Ok(laravel_tenantry::is(&tenant) && Order::query().filter(Order::id.eq(order) & Order::user_id.eq(user.id)).exists().await?)
+}
+```
+
+`is` tells whether the request runs as that tenant. Without the check, a user of one tenant can subscribe to another tenant's channel when the IDs match. The authorization request is in the `web` group, so Tenantry identifies its tenant as it does for any request.
 
 ## Queued jobs
 
@@ -353,6 +439,7 @@ central(|| app.assert_database_count("projects", 1)).await;
 - The guard doesn't see queries that you send through SQLx directly.
 - The tenant column is `tenant_id`, and the key column is `id`.
 - The registry has no update function. Change a tenant's `data` or domains with a query in `central`.
+- One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
 - A deleted tenant's files and cache values stay. Remove them in a `TenantDeleted` listener.
 
 ### Framework limits
@@ -362,7 +449,9 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | What is missing in the framework | Result |
 | --- | --- |
 | A hook around every job, or at dispatch. | A job carries its tenant ID and calls `run`. |
-| A cache prefix or a disk root that can change for each request. | You call `key` and `path` yourself. |
+| A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. | You call `key` and `path` yourself. |
+| A hook that names the channels of a broadcast. | You put the tenant in each channel name, and check it with `is`. |
+| Configuration that can change for each request. The configuration is one value for the application. | No configuration for each tenant. Read a tenant's values with `tenant().await?.get("key")`, and pass them on. |
 | A URL root outside a request other than `APP_URL`. | You call `Tenant::url` in jobs and commands. |
 | A session store that deletes a user's other sessions for one tenant only. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
 | Migrations that roll back. | No `tenants:rollback`. |
