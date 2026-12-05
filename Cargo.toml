@@ -6,6 +6,8 @@ rust-version = "1.99"
 description = "Multi-tenancy for Laravel for Rust."
 license = "MIT"
 repository = "https://github.com/redhaven-rs/laravel-tenantry"
+keywords = ["laravel", "multi-tenancy", "tenancy", "tenant", "saas"]
+categories = ["web-programming", "database"]
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
