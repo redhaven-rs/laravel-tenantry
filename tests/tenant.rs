@@ -354,6 +354,93 @@ async fn a_listener_can_migrate_the_tenant_that_work_enters(_app: Application) {
     assert_eq!(relisten.unwrap().id, "relisten");
 }
 
+fn with_a_listener_that_creates() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(
+                async |event: Event<TenantEntered>| match event.id.as_str() {
+                    "outer" => tenants::create("inner").await.map(drop),
+                    _ => Ok(()),
+                },
+            );
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_a_listener_that_creates)]
+async fn a_listener_of_a_create_can_create_a_tenant(_app: Application) -> laravel::Result<()> {
+    let created = async { tenants::create("outer").await };
+    let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
+
+    created.expect("the creates wait for each other")?;
+    assert!(tenants::find("inner").await?.is_some());
+    Ok(())
+}
+
+laravel::db::migrations!(fn migrations_that_migrate = "tests/migrations/migrating");
+
+fn with_a_migration_that_migrates() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(migrations_that_migrate());
+    common::with_provider(provider)
+}
+
+#[laravel::test(app = with_a_migration_that_migrates)]
+async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Result<()> {
+    let created = async { tenants::create("migrating").await };
+    let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
+
+    let error = created
+        .expect("the migration waits for itself")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("one tenant's migrations run at a time"),
+        "{error}"
+    );
+    assert_eq!(tenants::find("migrating").await?, None);
+    assert!(
+        laravel::db::manager()
+            .connection("tenant_migrating")
+            .is_err()
+    );
+    Ok(())
+}
+
+fn with_a_listener_that_never_ends() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |_: Event<TenantEntered>| {
+                std::future::pending::<laravel::Result<()>>().await
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_a_listener_that_never_ends)]
+async fn a_create_that_ends_before_its_end_keeps_no_tenant(
+    _app: Application,
+) -> laravel::Result<()> {
+    let created = async { tenants::create("unbuilt").domain("unbuilt.test").await };
+    let created = tokio::time::timeout(std::time::Duration::from_millis(50), created).await;
+
+    assert!(created.is_err(), "the listener ends");
+    assert_eq!(tenants::find("unbuilt").await?, None);
+    assert_eq!(tenants::for_domain("unbuilt.test").await?, None);
+    assert!(laravel::db::manager().connection("tenant_unbuilt").is_err());
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn migrate_needs_a_tenant_database(_app: Application) -> laravel::Result<()> {
     assert_stopped!(Error::NoTenantDatabase, [laravel_tenantry::migrate(1)]);

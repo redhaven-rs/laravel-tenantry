@@ -177,7 +177,8 @@ pub async fn find_or_fail(id: &str) -> laravel::Result<Tenant> {
     known(id.to_owned()).await
 }
 
-/// Returns the tenant that `domain` serves.
+/// Returns the tenant whose [`domains`](Tenant::domains) hold `domain`. With
+/// [`by::subdomain`](crate::by::subdomain), a tenant's domain is the label, such as `acme`.
 ///
 /// # Errors
 ///
@@ -252,7 +253,11 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 ///
 /// Awaiting it dispatches [`TenantCreated`]. It returns an error when the ID can't be a tenant
 /// ID, when the tenant or one of its domains exists, when a domain is a central domain or isn't
-/// a host name, or when the database can't be built. A tenant whose database can't be built isn't kept.
+/// a host name, or when the database can't be built.
+///
+/// The database is built first, and the tenant's rows are written last. So a create that fails,
+/// or that ends before its end, keeps no tenant, and no other work sees a tenant without its
+/// tables. Until then, the work that builds the tenant reads it with [`tenant`](crate::tenant()).
 ///
 /// It also returns the error of a listener that fails. The tenant is kept then, because its
 /// database exists.
@@ -295,13 +300,11 @@ impl Create {
             down: false,
         };
 
-        // The row comes first, so that two requests can't build one tenant at the same time.
-        central(|| insert(&tenant)).await?;
-        if database::central().is_some()
-            && let Err(error) = database::prepare(&id, Some(&tenant)).await
-        {
-            central(|| remove(&tenant.id)).await?;
-            return Err(error);
+        match database::connection(&id) {
+            Some(connection) => {
+                database::one_at_a_time(build(&id, &tenant, connection)).await?;
+            }
+            None => write(&tenant).await?,
         }
         TenantCreated {
             tenant: tenant.clone(),
@@ -322,7 +325,67 @@ impl IntoFuture for Create {
     }
 }
 
-async fn insert(tenant: &Tenant) -> laravel::Result<()> {
+/// Builds the database of `tenant`, then writes its rows. The rows come last, so no other work
+/// sees the tenant before its tables exist, and a build that ends before its end keeps no tenant.
+async fn build(id: &Id, tenant: &Tenant, connection: String) -> laravel::Result<()> {
+    central(|| free(tenant)).await?;
+    let mut unbuilt = Unbuilt(Some(connection));
+    database::prepare(id, Some(tenant)).await?;
+    let written = write(tenant).await;
+    // Another process can create the same tenant at this moment. That tenant has the connection.
+    let exists =
+        |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
+    if written.as_ref().err().is_none_or(exists) {
+        unbuilt.0 = None;
+    }
+
+    written
+}
+
+/// Forgets the connection of a tenant that `create` builds, unless the tenant gets its rows.
+/// Only a tenant in the `tenants` table has a connection.
+struct Unbuilt(Option<String>);
+
+impl Drop for Unbuilt {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.0 {
+            db::manager().remove_connection(connection);
+        }
+    }
+}
+
+/// Writes the rows of `tenant`.
+async fn write(tenant: &Tenant) -> laravel::Result<()> {
+    let written = central(|| {
+        db::transaction(async |_| {
+            free(tenant).await?;
+            db::table("tenants")
+                .insert(values! { id: &tenant.id, data: &tenant.data })
+                .await?;
+            let domains = tenant.domains.iter();
+            let domains: Vec<_> = domains
+                .map(|domain| values! { domain: domain, tenant_id: &tenant.id })
+                .collect();
+            if !domains.is_empty() {
+                db::table("domains").insert(domains).await?;
+            }
+            Ok(())
+        })
+    })
+    .await;
+
+    match written {
+        // Another create can write the same tenant or domain between the check and the insert.
+        Err(error) if db::is_unique_violation(&error) => {
+            central(|| free(tenant)).await?;
+            Err(error)
+        }
+        written => written,
+    }
+}
+
+/// Returns an error when the ID of `tenant`, or one of its domains, is in use.
+async fn free(tenant: &Tenant) -> laravel::Result<()> {
     if db::table("tenants")
         .filter(col("id").eq(&tenant.id))
         .exists()
@@ -341,20 +404,7 @@ async fn insert(tenant: &Tenant) -> laravel::Result<()> {
         return Err(Error::DomainTaken { domain }.into());
     }
 
-    db::transaction(async |_| {
-        db::table("tenants")
-            .insert(values! { id: &tenant.id, data: &tenant.data })
-            .await?;
-        let domains = tenant.domains.iter();
-        let domains: Vec<_> = domains
-            .map(|domain| values! { domain: domain, tenant_id: &tenant.id })
-            .collect();
-        if !domains.is_empty() {
-            db::table("domains").insert(domains).await?;
-        }
-        Ok(())
-    })
-    .await
+    Ok(())
 }
 
 async fn remove(id: &str) -> laravel::Result<()> {
@@ -452,7 +502,13 @@ pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Te
             return Err(Error::DomainTaken { domain }.into());
         }
         let added = domains().insert(values! { domain: &domain, tenant_id: id });
-        added.await.map(drop)
+        match added.await {
+            // Another call can add the domain between the check and the insert.
+            Err(error) if db::is_unique_violation(&error) => {
+                Err(Error::DomainTaken { domain }.into())
+            }
+            added => added.map(drop),
+        }
     })
     .await?;
 
@@ -471,12 +527,17 @@ pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result
     let written = domain.as_ref();
     let domain = identify::canonical(written);
     known(id.to_owned()).await?;
-    let removed = central(|| {
-        // A row from before Tenantry checked each domain holds the text as it was written.
-        db::table("domains")
-            .filter(col("tenant_id").eq(id))
-            .filter(col("domain").is_in([domain.as_str(), written]))
-            .delete()
+    let removed = central(|| async {
+        let remove = |domain: &str| {
+            let serving = db::table("domains").filter(col("tenant_id").eq(id));
+            serving.filter(col("domain").eq(domain)).delete()
+        };
+        // A row from before Tenantry checked each domain holds the text as it was written. One
+        // call removes one row, so such a row goes first.
+        match remove(written).await? {
+            0 => remove(&domain).await,
+            removed => Ok(removed),
+        }
     })
     .await?;
     if removed == 0 {
@@ -490,13 +551,8 @@ pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result
 /// be text that the host of a request can be. A central domain can't serve a tenant, because
 /// identification gives it to the application itself.
 fn served(domain: &str) -> Result<String, Error> {
-    let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-    let names_a_label =
-        |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(in_a_label);
-    // One dot can end a full name.
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
-    let domain = domain.to_ascii_lowercase();
-    if domain.len() > 253 || !domain.split('.').all(names_a_label) {
+    let domain = identify::written(domain);
+    if !identify::names_a_host(&domain) {
         return Err(Error::InvalidDomain { domain });
     }
     if identify::central_domains().contains(&domain) {

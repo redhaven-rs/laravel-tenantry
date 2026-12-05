@@ -1,19 +1,25 @@
 mod common;
 
-use common::{Note, with_databases as create};
+use std::future::IntoFuture;
+
+use common::{Note, assert_stopped, with_databases as create};
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantryServiceProvider, central, migrate, run, tenants};
+use laravel_tenantry::{Error, TenantryServiceProvider, central, migrate, run, tenants};
 
 async fn bodies() -> laravel::Result<Vec<String>> {
     Note::query().order_by(Note::id).pluck(Note::body).await
 }
 
 #[laravel::test(app = create)]
-async fn migrate_builds_the_database_of_a_tenant(_app: Application) -> laravel::Result<()> {
-    assert_eq!(migrate("acme").await?, 1);
+async fn migrate_runs_the_pending_migrations_of_a_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme").await?;
     assert_eq!(migrate("acme").await?, 0);
+
+    // Only a tenant in the `tenants` table gets a database.
+    assert_stopped!(Error::UnknownTenant { .. }, [migrate("globex")]);
+    assert!(db::manager().connection("tenant_globex").is_err());
 
     assert_eq!(run("acme", bodies).await?, [""; 0]);
     assert!(run("globex", bodies).await.is_err());
@@ -22,9 +28,28 @@ async fn migrate_builds_the_database_of_a_tenant(_app: Application) -> laravel::
 }
 
 #[laravel::test(app = create)]
+async fn a_second_create_keeps_the_connection_of_the_first(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (one, two) = tokio::join!(
+        tenants::create("twin").into_future(),
+        tenants::create("twin").into_future()
+    );
+
+    let stopped: Vec<_> = [one, two].into_iter().filter_map(Result::err).collect();
+    assert_eq!(stopped.len(), 1);
+    assert!(matches!(
+        stopped[0].downcast_ref(),
+        Some(Error::TenantExists { .. })
+    ));
+    assert_eq!(run("twin", bodies).await?, [""; 0]);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
 async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> laravel::Result<()> {
-    migrate("acme").await?;
-    migrate(42).await?;
+    tenants::create("acme").await?;
+    tenants::create(42).await?;
 
     run("acme", || create!(Note { body: "Buy anvils" })).await?;
     run(42, || {

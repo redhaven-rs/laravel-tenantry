@@ -12,7 +12,7 @@ use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
 use crate::registry::{self, Tenant};
-use crate::tenant::{self, Id};
+use crate::tenant::{self, Id, Scope};
 use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
@@ -35,8 +35,63 @@ pub(crate) struct Database {
 /// with many tenants holds connections only for the tenants in use.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// The framework's migrator takes no lock, and two runs on one database fail.
+/// The framework's migrator takes no lock, and two runs on one database fail. A create that fails
+/// also forgets a connection that another create of the same tenant could use.
 static PREPARING: Mutex<()> = Mutex::const_new(());
+
+tokio::task_local! {
+    /// Set for the work that holds [`PREPARING`].
+    static HOLDS_THE_LOCK: ();
+    /// Set while a tenant's migrations run.
+    static MIGRATING: ();
+}
+
+/// Runs `work` while no other work of this process builds or migrates a tenant.
+pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
+    // Work that this work awaits would wait for itself.
+    if HOLDS_THE_LOCK.try_with(|()| ()).is_ok() {
+        return work.await;
+    }
+    let _held = PREPARING.lock().await;
+
+    HOLDS_THE_LOCK.scope((), work).await
+}
+
+/// Runs `work` while no other process migrates the database of `connection`. The lock is the
+/// database's own, so it ends when its process ends.
+async fn in_one_process<T>(
+    connection: &AnyConnection,
+    work: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    let mut session = connection.configuration().clone();
+    session.max_connections = 1;
+    let session = db::manager().connect(session)?;
+    let done = async {
+        let mut held = session.begin().await?;
+        match session.driver() {
+            // This lock ends with the transaction.
+            Driver::Postgres => {
+                let lock = "SELECT pg_advisory_xact_lock(8387231245791425145)";
+                held.query(lock).statement().await?;
+            }
+            // This lock ends with the session. MariaDB has no endless wait.
+            _ => {
+                let lock =
+                    "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(DATABASE())), 86400) AS CHAR)";
+                let locked = held.query(lock).scalar::<String>().await?;
+                if locked.as_deref() != Some("1") {
+                    return Err(Error::MigrationLock.into());
+                }
+            }
+        }
+
+        work.await
+    }
+    .await;
+    session.close().await;
+
+    done
+}
 
 /// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
 /// database of their own.
@@ -161,14 +216,30 @@ fn path_of(location: &str) -> Option<usize> {
 ///
 /// Returns an error when the application has no
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), when `tenant` can't be a
-/// tenant ID, or when a migration fails.
+/// tenant ID, when the tenant doesn't exist, or when a migration fails. A tenant migration that
+/// calls it gets an error, because one tenant's migrations run at a time.
 pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
-    prepare(&Id::new(&tenant.to_string())?, None).await
+    let id = Id::new(&tenant.to_string())?;
+    if central().is_none() {
+        return Err(Error::NoTenantDatabase.into());
+    }
+    // Only a tenant in the `tenants` table gets a database. The work that builds a tenant runs as
+    // the tenant before the table has it.
+    let tenant = match Scope::current() {
+        Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
+        _ => Arc::new(registry::known(id.to_string()).await?),
+    };
+
+    prepare(&id, Some(&tenant)).await
 }
 
 /// Creates the database of tenant `id` when its server doesn't have it, and runs the pending
 /// tenant migrations on it.
 pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<usize> {
+    // A migration that runs the migrations would run itself.
+    if MIGRATING.try_with(|()| ()).is_ok() {
+        return Err(Error::MigratesInMigration.into());
+    }
     let name = register(id, tenant).await?;
     let config = laravel::config();
     let migrations = config
@@ -192,16 +263,21 @@ pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result
     };
     let ran = async {
         if let Some(connection) = &committing {
-            let _one_at_a_time = PREPARING.lock().await;
-            create(connection).await?;
+            one_at_a_time(create(connection)).await?;
         }
         // A migration runs as its tenant, so its code can read the tenant's ID. The migrations
         // take the lock after the work enters the tenant, so a `TenantEntered` listener can
-        // prepare a database too.
+        // prepare a database too. Each scope copies the work that it wraps, so the box keeps the
+        // stack small when a listener builds a tenant.
         let tenant = tenant.cloned().map(Arc::new);
-        tenant::run_as(id.clone(), tenant, || async {
-            let _one_at_a_time = PREPARING.lock().await;
-            migrator.migrate(|_| {}).await
+        tenant::run_as(id.clone(), tenant, || {
+            Box::pin(one_at_a_time(async {
+                let migrating = MIGRATING.scope((), migrator.migrate(|_| {}));
+                match &committing {
+                    Some(connection) => in_one_process(connection, migrating).await,
+                    None => migrating.await,
+                }
+            }))
         })
         .await
     }

@@ -8,6 +8,7 @@ use laravel::context::Context;
 use laravel::db::{self, Condition, IntoExpr};
 use laravel::event;
 use laravel::queue::{Next, middleware};
+use laravel::task;
 
 use crate::registry::{self, Tenant, TenantEntered, TenantLeft};
 use crate::{Error, database};
@@ -123,18 +124,22 @@ where
         }
     }
 
-    // Work that already runs as this tenant enters no tenant, so it dispatches no event.
-    let scope = Scope::Tenant(id.clone(), tenant);
-    if current().is_ok_and(|current| current == id) {
-        return enter(scope, connection, work).await;
+    // Work that already runs as this tenant enters no tenant, so it dispatches no event. It
+    // keeps the tenant's row, when the outer work has it.
+    if let Some(Scope::Tenant(current, row)) = Scope::current()
+        && current == id
+    {
+        return enter(Scope::Tenant(id, tenant.or(row)), connection, work).await;
     }
+    let scope = Scope::Tenant(id.clone(), tenant);
 
     enter(scope, connection, || async move {
-        let mut leaving = Leaving(Some(id.to_string()));
-        announce(TenantEntered { id: id.to_string() }).await;
+        let entered = id.to_string();
+        let mut leaving = Leaving(Some(id));
+        announce(TenantEntered { id: entered }).await;
         let output = work().await;
         if let Some(id) = leaving.0.take() {
-            announce(TenantLeft { id }).await;
+            announce(TenantLeft { id: id.to_string() }).await;
         }
         output
     })
@@ -143,16 +148,31 @@ where
 
 /// Dispatches [`TenantLeft`] for work that ends before its end: a panic, or a request that the
 /// client closes. Nothing can await in a drop, so the listeners run in a task of their own.
-struct Leaving(Option<String>);
+struct Leaving(Option<Id>);
 
 impl Drop for Leaving {
     fn drop(&mut self) {
         let in_the_application =
             Context::current().is_some() && tokio::runtime::Handle::try_current().is_ok();
-        if let Some(id) = self.0.take()
-            && in_the_application
-        {
-            spawn(announce(TenantLeft { id }));
+        let (Some(id), Some(scope), true) = (self.0.take(), Scope::current(), in_the_application)
+        else {
+            return;
+        };
+        let connection = database::connection(&id);
+        let id = id.to_string();
+        let left = move || enter(scope, connection, || announce(TenantLeft { id }));
+
+        // A graceful shutdown waits for background work. It admits none after it starts, so the
+        // listeners then run in a plain task.
+        let waited_for = {
+            let left = left.clone();
+            task::background(async move {
+                left().await;
+                Ok(())
+            })
+        };
+        if waited_for.is_err() {
+            task::spawn(left());
         }
     }
 }

@@ -1,6 +1,8 @@
 //! Finds the tenant that a request is for, and runs the request as that tenant.
 
 use std::any::Any;
+use std::net::Ipv6Addr;
+use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::str::FromStr;
 
@@ -257,20 +259,57 @@ impl FromStr for CentralDomains {
 
     fn from_str(domains: &str) -> Result<Self, Self::Err> {
         let domain = |entry: &str| {
-            let host = host_of(&format!("central://{entry}")).map(canonical);
-            match host {
-                Some(host) if !host.is_empty() && !host.contains(char::is_whitespace) => Ok(host),
-                _ => Err(format!("`{entry}` isn't a host")),
+            // An IPv6 address has colons of its own, and brackets around it.
+            let (host, port) = match entry.rsplit_once(':') {
+                Some((host, port)) if !entry.ends_with(']') => (host, Some(port)),
+                _ => (entry, None),
+            };
+            let host = written(host);
+            let address = host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'));
+            let is_a_host = match address {
+                Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+                None => names_a_host(&host),
+            };
+            let is_a_port = |port: &str| {
+                port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<NonZeroU16>().is_ok()
+            };
+
+            match is_a_host && port.is_none_or(is_a_port) {
+                true => Ok(host),
+                false => Err(format!("`{entry}` isn't a host, or a host and a port")),
             }
         };
         let entries = domains.split(',').map(str::trim);
-
-        entries
+        let domains: Vec<_> = entries
             .filter(|entry| !entry.is_empty())
             .map(domain)
-            .collect::<Result<_, _>>()
-            .map(Self)
+            .collect::<Result<_, _>>()?;
+
+        match domains.is_empty() {
+            true => Err("it names no host".to_owned()),
+            false => Ok(Self(domains)),
+        }
     }
+}
+
+/// `domain` as its writer means it: in lower case, and without the one dot that can end a full
+/// name. A request host can have more dots at its end, so [`canonical`] removes each of them.
+pub(crate) fn written(domain: &str) -> String {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+
+    domain.to_ascii_lowercase()
+}
+
+/// Whether `host` is the name of a host: labels of 1 to 63 letters, digits, `-`, or `_`, with a
+/// `.` between them, and 253 characters at most.
+pub(crate) fn names_a_host(host: &str) -> bool {
+    let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    let names_a_label =
+        |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(in_a_label);
+
+    host.len() <= 253 && host.split('.').all(names_a_label)
 }
 
 fn host_of(url: &str) -> Option<&str> {
