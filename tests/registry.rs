@@ -177,6 +177,12 @@ async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel
     let acme = tenants::remove_domain("acme", "Old.Acme.test.").await?;
     assert_eq!(acme.domains, ["acme.test", "shop.acme.test"]);
 
+    // One call removes one row: the row with the text as written, when the tenant has it.
+    let old = laravel::db::values! { domain: "Acme.Test.", tenant_id: "acme" };
+    central(|| laravel::db::table("domains").insert(old)).await?;
+    let acme = tenants::remove_domain("acme", "Acme.Test.").await?;
+    assert_eq!(acme.domains, ["acme.test", "shop.acme.test"]);
+
     // A tenant removes only its own domains.
     assert_stopped!(
         Error::UnknownDomain { .. },

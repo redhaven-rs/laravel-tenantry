@@ -80,7 +80,8 @@ The host resolvers match a domain. The others read a tenant ID.
 - A request that names a tenant that doesn't exist gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
-- An entry of `CENTRAL_DOMAINS` can have a port, as `localhost:8000` has. Tenantry reads the host only. An entry that isn't a host stops the boot.
+- An entry of `CENTRAL_DOMAINS` is a host, or a host and a port, such as `localhost:8000` or `[::1]:8000`. Tenantry keeps the host only.
+- Any other entry stops the boot, such as a URL, a path, or a space. A setting that names no host also stops the boot.
 
 Put `require_tenant` on the routes of the tenants, and `require_central` on the routes of the application itself. Each one answers the other kind of request with a 404.
 
@@ -146,7 +147,15 @@ tenants::delete("acme").await?;
 
 `data` is a JSON column for what your application keeps about a tenant. The framework has one configuration for the application, so keep a tenant's own settings here.
 
-With a tenant database, `create` also creates the database and migrates it. A tenant whose database can't be built isn't kept. `delete` also drops the database.
+With a tenant database, `create` also creates the database and migrates it. `delete` also drops the database.
+
+`create` builds the database first, and writes the tenant's rows last. Things to know:
+
+- A `create` that fails, or that ends before its end, keeps no tenant. Its database can stay, with some of the migrations, and the next `create` of the same ID completes it. What its listeners did also stays, such as a job that they dispatched.
+- No other work sees the tenant before its tables exist. A request, a `delete`, or a `migrate` for it gets "the tenant doesn't exist" until then. Only `run` with the same ID, in the same process, reaches the database during the build.
+- The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
+- One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
+- On PostgreSQL, MySQL, and MariaDB, a lock in the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. SQLite has no such lock.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
@@ -164,7 +173,7 @@ Things to know:
 - A central domain can't serve a tenant, so `create` and `add_domain` refuse it.
 - A domain is a host name: labels of letters, digits, `-`, and `_`, with a `.` between them. A label has 1 to 63 characters, and a domain has 253 at most.
 - `create` and `add_domain` refuse any other text, such as a port, a space, or an empty label. They store the domain in lower case, without the one dot that can end a full name.
-- An earlier version stored a domain as it was written. A row with upper case or a dot at its end serves no request. Remove it with `remove_domain`, which also takes the text as the row holds it, and add the domain again.
+- An earlier version stored a domain as it was written. A row with upper case or a dot at its end serves no request. Remove it with `remove_domain`, which also takes the text as the row holds it, and add the domain again. One call removes one row.
 - `remove_domain` returns an error when the domain doesn't serve the tenant.
 - `remove_domain` can remove a tenant's last domain, because a header or a path can still identify the tenant.
 - When a listener fails, the function returns the listener's error. The change stays.
@@ -172,12 +181,14 @@ Things to know:
 `run` dispatches `TenantEntered` before its work and `TenantLeft` after it. Each event has the tenant's `id`, and its listeners run as the tenant. Things to know:
 
 - Each request of a tenant dispatches both events, so keep the listeners fast.
-- A listener that fails is reported, and the work still runs.
+- A listener that fails is reported, and the work still runs. A listener that panics gives the request a 500, as it does for each event of the framework.
 - A `run` inside work that already runs as the same tenant dispatches no event.
 - Work can end before its end: it panics, or the client closes the request. `TenantLeft` is still dispatched then, and its listeners run in a task of their own.
 - A tenant's migrations run as the tenant, so `tenants::create`, `migrate`, and `tenants:migrate` dispatch both events. A `TenantEntered` listener can then run before the tenant's tables exist.
-- A listener can call `migrate` or `tenants::create`. A migration can't: one tenant's migrations run at a time, so that call never returns.
-- When a server shutdown cuts off a request, the `TenantLeft` listeners can run after the database pools close. So don't keep work that must happen in a `TenantLeft` listener.
+- A listener can call `migrate` or `tenants::create`. A migration can't: one tenant's migrations run at a time, so that call returns an error.
+- Call them in the listener itself, and not in a task that the listener spawns and awaits. During a `create`, such a task waits for the `create`, and the `create` waits for the task.
+- The `TenantLeft` listeners of work that ends before its end are background work, so a graceful shutdown waits for them.
+- After a shutdown starts, the framework admits no new background work. So when work ends early during a shutdown, its `TenantLeft` listeners can stop at any point, or fail. Don't keep work that must happen in a `TenantLeft` listener.
 
 ### Maintenance
 
@@ -352,7 +363,7 @@ laravel tenants:down acme              # each request for the tenant gets a 503
 laravel tenants:up acme
 ```
 
-`tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code.
+`tenants:migrate` runs the pending tenant migrations. Run it after you add a tenant migration. It also creates a database that is missing. `laravel_tenantry::migrate(id).await?` does the same for one tenant from your code. It returns an error for an ID that names no tenant.
 
 A tenant that fails doesn't stop the others. The command then names the tenants that failed, and exits with 1. In production, `tenants:seed` asks first, unless you pass `--force`.
 
@@ -521,7 +532,8 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A session store that deletes a user's other sessions for one tenant only. A package can add a session driver, but it can't wrap the built-in `database` driver. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
 | Migrations that roll back. | No `tenants:rollback`. |
 | A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
-| A task that a shutdown waits for. `laravel::task::spawn` gives none, and the pools close first. | A `TenantLeft` listener of a request that a shutdown cuts off can fail, or not finish. |
+| Background work that a shutdown still admits after it starts, and pools that stay open for it. `laravel::task::background` admits none then. | When a request ends early during a shutdown, or the shutdown cuts it off, its `TenantLeft` listeners can fail, or not finish. |
+| A migrator that locks across processes. | Tenantry takes a lock of its own in the tenant's database: an advisory lock on PostgreSQL, and `GET_LOCK` on MySQL and MariaDB. On SQLite, run one `tenants:migrate` at a time. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |

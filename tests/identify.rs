@@ -54,7 +54,10 @@ fn api(route: &mut Router) {
 /// An application that identifies tenants with `provider`, and has the tenants `acme` and `7`.
 fn app(provider: TenantryServiceProvider) -> Application {
     common::configure()
-        .with_env("CENTRAL_DOMAINS", "app.test:8000, Admin.App.test.")
+        .with_env(
+            "CENTRAL_DOMAINS",
+            "app.test:8000, Admin.App.test., [::1]:8000",
+        )
         .with_providers(|providers| {
             providers.add(provider);
         })
@@ -99,6 +102,7 @@ async fn a_domain_names_its_tenant(app: Application) {
     whoami("http://app.test.../whoami")
         .await
         .assert_see("central");
+    whoami("http://[::1]/whoami").await.assert_see("central");
     whoami("http://seven.example.com/api/whoami")
         .await
         .assert_ok()
@@ -149,14 +153,46 @@ async fn routes_can_need_a_tenant_or_the_central_application(app: Application) {
 }
 
 #[test]
-#[should_panic(expected = "CENTRAL_DOMAINS")]
-fn a_central_domain_is_a_host() {
-    common::configure()
-        .with_env("CENTRAL_DOMAINS", "app.test, ad min.app.test")
-        .with_providers(|providers| {
-            providers.add(TenantryServiceProvider::new().identify(by::domain()));
+fn a_central_domain_is_a_host_or_a_host_and_a_port() {
+    let boots = |domains: &'static str| {
+        std::panic::catch_unwind(|| {
+            common::configure()
+                .with_env("CENTRAL_DOMAINS", domains)
+                .with_providers(|providers| {
+                    providers.add(TenantryServiceProvider::new().identify(by::domain()));
+                })
+                .create();
         })
-        .create();
+        .is_ok()
+    };
+
+    for domains in [
+        "app.test",
+        "app.test:8000, [::1]:8000",
+        "127.0.0.1,app.test.",
+    ] {
+        assert!(boots(domains), "`{domains}` stops the boot");
+    }
+    let not_hosts = [
+        "app.test, ad min.app.test",
+        "http://app.test",
+        "app.test/admin",
+        "user@app.test",
+        "app!.test",
+        "app_#.test",
+        "app.test:port",
+        "app.test:0",
+        "app.test:+80",
+        "app.test:99999",
+        "app.test..",
+        "::1",
+        ":8000",
+        ".",
+        ", ,",
+    ];
+    for domains in not_hosts {
+        assert!(!boots(domains), "`{domains}` doesn't stop the boot");
+    }
 }
 
 fn by_subdomain() -> Application {
