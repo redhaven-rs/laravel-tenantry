@@ -13,8 +13,11 @@ It needs `laravel-rust` 0.2. Its tests run on SQLite, and a test application run
 
 ```toml
 [dependencies]
-laravel-tenantry = { path = "../laravel-tenantry" }
+laravel-rust = { version = "0.2", features = ["database-postgres"] }
+laravel-tenantry = "0.1"
 ```
+
+Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
 
 Register the provider in `src/app.rs`, and call the methods for the parts that you want:
 
@@ -524,6 +527,7 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 
 | What is missing in the framework | Result |
 | --- | --- |
+| A `database` feature that compiles without a driver. | Tenantry alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
 | A hook around every job, or at dispatch. A context value that belongs to one task, not to the whole request. | A job carries its tenant ID and names the `in_tenant` middleware. |
 | A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. A way for a package to wrap a built-in cache store: `CacheManager` gives out a `Repository`, which hides the store. | You call `key` and `path` yourself. `throttle` does it for a route's rate limit. |
 | A hook that names the channels of a broadcast. | You put the tenant in each channel name, and check it with `is`. |
