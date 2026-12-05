@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel for Rust."
 license = "MIT"
-repository = "https://github.com/therecluse26/laravel-tenantry"
+repository = "https://github.com/redhaven-rs/laravel-tenantry"
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
