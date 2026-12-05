@@ -259,7 +259,8 @@ pub async fn in_tenant(next: Next, tenant: String) -> laravel::Result<()> {
 /// # }
 /// ```
 ///
-/// Outside a tenant, it returns `name`, which no tenant's key equals.
+/// Outside a tenant, it returns `name`. A tenant's key starts with `tenant:`, so keep that
+/// prefix out of the names of the central application.
 #[must_use]
 pub fn key(name: impl AsRef<str>) -> String {
     match current() {

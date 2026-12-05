@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::pin::Pin;
+use std::str::FromStr;
 
 use laravel::http::middleware::Throttle;
 use laravel::http::{Next, Request, Response, middleware};
@@ -242,11 +243,34 @@ pub(crate) fn central_domains() -> Vec<String> {
 }
 
 /// `host` as the `domains` table and the central domains hold a domain: in lower case, and
-/// without the dot that can end a full name. So `Acme.Example.com.` is `acme.example.com`.
+/// without a dot at its end. So `Acme.Example.com.` is `acme.example.com`.
 pub(crate) fn canonical(host: &str) -> String {
-    let host = host.strip_suffix('.').unwrap_or(host);
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
 
-    host.to_ascii_lowercase()
+/// The central domains that `CENTRAL_DOMAINS` names, with commas between them. An entry can have
+/// a port, as the host of `APP_URL` can.
+pub(crate) struct CentralDomains(pub(crate) Vec<String>);
+
+impl FromStr for CentralDomains {
+    type Err = String;
+
+    fn from_str(domains: &str) -> Result<Self, Self::Err> {
+        let domain = |entry: &str| {
+            let host = host_of(&format!("central://{entry}")).map(canonical);
+            match host {
+                Some(host) if !host.is_empty() && !host.contains(char::is_whitespace) => Ok(host),
+                _ => Err(format!("`{entry}` isn't a host")),
+            }
+        };
+        let entries = domains.split(',').map(str::trim);
+
+        entries
+            .filter(|entry| !entry.is_empty())
+            .map(domain)
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
 }
 
 fn host_of(url: &str) -> Option<&str> {

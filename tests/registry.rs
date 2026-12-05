@@ -148,7 +148,16 @@ async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel
         "acme.test\t",
         "a/b",
     ];
-    for domain in not_hosts {
+    let long_label = format!("{}.test", "a".repeat(64));
+    let long_name = [&"a".repeat(63); 4].map(String::as_str).join(".");
+    let not_names = [
+        ".acme.test",
+        "acme..test",
+        "localhost..",
+        &long_label,
+        &long_name,
+    ];
+    for domain in not_hosts.into_iter().chain(not_names) {
         assert_stopped!(Error::InvalidDomain { .. }, [add(domain), create(domain)]);
     }
     assert_eq!(tenants::find("initech").await?, None);
@@ -161,6 +170,12 @@ async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel
     );
     assert_eq!(tenants::for_domain("FULL.acme.test.").await?, Some(acme));
     tenants::remove_domain("acme", "full.acme.test.").await?;
+
+    // A row that an earlier version stored as it was written can still go.
+    let old = laravel::db::values! { domain: "Old.Acme.test.", tenant_id: "acme" };
+    central(|| laravel::db::table("domains").insert(old)).await?;
+    let acme = tenants::remove_domain("acme", "Old.Acme.test.").await?;
+    assert_eq!(acme.domains, ["acme.test", "shop.acme.test"]);
 
     // A tenant removes only its own domains.
     assert_stopped!(
