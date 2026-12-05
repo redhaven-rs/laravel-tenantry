@@ -15,21 +15,76 @@ use sqlparser::parser::Parser;
 use crate::Error;
 use crate::tenant::Scope;
 
-const TENANT_COLUMN: &str = "tenant_id";
-const KEY: &str = "id";
-
-enum Violation {
-    Query(String),
-    Insert(String),
-    Unchecked(String),
+/// A table of the application's database whose rows belong to a tenant, for
+/// [`TenantryServiceProvider::tenant_table`](crate::TenantryServiceProvider::tenant_table).
+///
+/// The tenant's ID is in the `tenant_id` column and the key is the `id` column, unless the table
+/// names others:
+///
+/// ```
+/// use laravel_tenantry::TenantTable;
+///
+/// TenantTable::new("documents").column("team_id").key("uuid");
+/// ```
+#[derive(Clone, Debug)]
+pub struct TenantTable {
+    name: String,
+    column: String,
+    key: String,
 }
 
+impl TenantTable {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            column: "tenant_id".to_owned(),
+            key: "id".to_owned(),
+        }
+    }
+
+    /// Names the column that holds the tenant's ID.
+    #[must_use]
+    pub fn column(mut self, column: impl Into<String>) -> Self {
+        self.column = column.into();
+        self
+    }
+
+    /// Names the key column, which is the field that the model marks with `#[key]`.
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self
+    }
+}
+
+impl From<&str> for TenantTable {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for TenantTable {
+    fn from(name: String) -> Self {
+        Self::new(name)
+    }
+}
+
+enum Violation {
+    Query,
+    Insert,
+    Unchecked,
+}
+
+/// What a statement did wrong, and the tenant table that it did it to.
+type Stopped<'a> = (Violation, &'a TenantTable);
+
 pub(crate) struct Guard {
-    tables: Vec<String>,
+    tables: Vec<TenantTable>,
 }
 
 impl Guard {
-    pub(crate) fn new(tables: Vec<String>) -> Self {
+    pub(crate) fn new(tables: Vec<TenantTable>) -> Self {
         Self { tables }
     }
 
@@ -38,38 +93,42 @@ impl Guard {
         if matches!(scope, Some(Scope::Central)) {
             return Ok(());
         }
+        let Some((violation, table)) = self.violation(query.driver, &query.sql) else {
+            return Ok(());
+        };
         let location = query.location;
-        Err(match (self.violation(query.driver, &query.sql), scope) {
-            (None, _) => return Ok(()),
-            (
-                Some(
-                    Violation::Query(table)
-                    | Violation::Insert(table)
-                    | Violation::Unchecked(table),
-                ),
-                None,
-            ) => Error::Outside { table, location },
-            (Some(Violation::Query(table)), _) => Error::Unscoped { table, location },
-            (Some(Violation::Insert(table)), _) => Error::UnscopedInsert { table, location },
-            (Some(Violation::Unchecked(table)), _) => Error::Unchecked { table, location },
+        let (table, column) = (table.name.clone(), table.column.clone());
+        Err(match (violation, scope) {
+            (_, None) => Error::Outside { table, location },
+            (Violation::Query, _) => Error::Unscoped {
+                table,
+                column,
+                location,
+            },
+            (Violation::Insert, _) => Error::UnscopedInsert {
+                table,
+                column,
+                location,
+            },
+            (Violation::Unchecked, _) => Error::Unchecked { table, location },
         }
         .into())
     }
 
-    fn violation(&self, driver: Driver, sql: &str) -> Option<Violation> {
+    fn violation(&self, driver: Driver, sql: &str) -> Option<Stopped<'_>> {
         // A statement can't use a table it doesn't name, so most statements skip the parser.
         let lowercase = sql.to_ascii_lowercase();
         let named = self
             .tables
             .iter()
-            .find(|table| lowercase.contains(&table.to_ascii_lowercase()))?;
+            .find(|table| lowercase.contains(&table.name.to_ascii_lowercase()))?;
         let dialect: Box<dyn Dialect> = match driver {
             Driver::Postgres => Box::new(PostgreSqlDialect {}),
             Driver::MySql | Driver::MariaDb => Box::new(MySqlDialect {}),
             Driver::Sqlite => Box::new(SQLiteDialect {}),
         };
         let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
-            return Some(Violation::Unchecked(named.clone()));
+            return Some((Violation::Unchecked, named));
         };
         let mut checker = Checker {
             tables: &self.tables,
@@ -83,9 +142,9 @@ impl Guard {
 }
 
 struct Checker<'a> {
-    tables: &'a [String],
+    tables: &'a [TenantTable],
     /// The first tenant table the statement's text names.
-    named: &'a str,
+    named: &'a TenantTable,
 }
 
 /// A table in a `from` clause, with the conditions of the join that brought it in.
@@ -95,10 +154,10 @@ struct Source<'a> {
     on: Option<&'a Expr>,
 }
 
-impl Visitor for Checker<'_> {
-    type Break = Violation;
+impl<'a> Visitor for Checker<'a> {
+    type Break = Stopped<'a>;
 
-    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Violation> {
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Stopped<'a>> {
         match statement {
             // `pre_visit_select` checks each select of a query, and of every statement below.
             Statement::Query(_)
@@ -110,17 +169,17 @@ impl Visitor for Checker<'_> {
             Statement::Insert(insert) => self.insert(insert),
             Statement::Update(update) => self.update(update),
             Statement::Delete(delete) => self.delete(delete),
-            _ => ControlFlow::Break(Violation::Unchecked(self.named.to_owned())),
+            _ => ControlFlow::Break((Violation::Unchecked, self.named)),
         }
     }
 
-    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Violation> {
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Stopped<'a>> {
         self.scoped(&select.from, select.selection.as_ref(), false)
     }
 }
 
-impl Checker<'_> {
-    fn insert(&self, insert: &Insert) -> ControlFlow<Violation> {
+impl<'a> Checker<'a> {
+    fn insert(&self, insert: &Insert) -> ControlFlow<Stopped<'a>> {
         let TableObject::TableName(name) = &insert.table else {
             return ControlFlow::Continue(());
         };
@@ -129,15 +188,15 @@ impl Checker<'_> {
                 if !insert
                     .columns
                     .iter()
-                    .any(|column| last(column).is_some_and(is(TENANT_COLUMN))) =>
+                    .any(|column| last(column).is_some_and(is(&table.column))) =>
             {
-                ControlFlow::Break(Violation::Insert(table.to_owned()))
+                ControlFlow::Break((Violation::Insert, table))
             }
             _ => ControlFlow::Continue(()),
         }
     }
 
-    fn update(&self, update: &Update) -> ControlFlow<Violation> {
+    fn update(&self, update: &Update) -> ControlFlow<Stopped<'a>> {
         let from = match &update.from {
             Some(
                 UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
@@ -151,7 +210,7 @@ impl Checker<'_> {
         )
     }
 
-    fn delete(&self, delete: &Delete) -> ControlFlow<Violation> {
+    fn delete(&self, delete: &Delete) -> ControlFlow<Stopped<'a>> {
         let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &delete.from;
         self.scoped(
             tables.iter().chain(delete.using.iter().flatten()),
@@ -160,17 +219,17 @@ impl Checker<'_> {
         )
     }
 
-    /// Checks that each tenant table in `from` has a `tenant_id = value` condition that `selection`
-    /// or the table's own join ANDs at its top level.
+    /// Checks that each tenant table in `from` has a condition that pins its tenant column to a
+    /// value, and that `selection` or the table's own join ANDs at its top level.
     ///
     /// A write to one row by its key passes without it, because that is how a model that was
     /// already read saves and deletes itself.
-    fn scoped<'a>(
+    fn scoped<'s>(
         &self,
-        from: impl IntoIterator<Item = &'a TableWithJoins>,
+        from: impl IntoIterator<Item = &'s TableWithJoins>,
         selection: Option<&Expr>,
         write: bool,
-    ) -> ControlFlow<Violation> {
+    ) -> ControlFlow<Stopped<'a>> {
         let mut sources = Vec::new();
         let mut others = 0;
         for table in from {
@@ -181,25 +240,24 @@ impl Checker<'_> {
             let Some(table) = self.tenant_table(source.name) else {
                 continue;
             };
-            let pinned = |column| {
+            let pinned = |column: &str| {
                 conjuncts(selection)
                     .chain(conjuncts(source.on))
                     .any(|condition| pins(condition, column, source, sole))
             };
-            if !pinned(TENANT_COLUMN) && !(write && pinned(KEY)) {
-                return ControlFlow::Break(Violation::Query(table.to_owned()));
+            if !pinned(&table.column) && !(write && pinned(&table.key)) {
+                return ControlFlow::Break((Violation::Query, table));
             }
         }
 
         ControlFlow::Continue(())
     }
 
-    fn tenant_table(&self, name: &ObjectName) -> Option<&str> {
+    fn tenant_table(&self, name: &ObjectName) -> Option<&'a TenantTable> {
         let name = last(name)?;
         self.tables
             .iter()
-            .find(|table| table.eq_ignore_ascii_case(name))
-            .map(String::as_str)
+            .find(|table| table.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -303,7 +361,7 @@ fn part(part: &ObjectNamePart) -> Option<&str> {
     }
 }
 
-fn is(expected: &str) -> impl Fn(&str) -> bool {
+fn is(expected: &str) -> impl Fn(&str) -> bool + '_ {
     move |name| name.eq_ignore_ascii_case(expected)
 }
 
@@ -311,10 +369,26 @@ fn is(expected: &str) -> impl Fn(&str) -> bool {
 mod tests {
     use super::*;
 
+    fn renamed() -> Guard {
+        let projects = TenantTable::new("projects").column("team_id").key("uuid");
+        Guard::new(vec![projects])
+    }
+
+    /// Checks `sql` as it is, and again on a table that names its own columns.
     fn stopped(driver: Driver, sql: &str) -> bool {
-        Guard::new(vec!["projects".into()])
+        let stopped = Guard::new(vec!["projects".into()])
             .violation(driver, sql)
-            .is_some()
+            .is_some();
+        let sql = sql
+            .replace("tenant_id", "team_id")
+            .replace("`id`", "`uuid`")
+            .replace(r#""id""#, r#""uuid""#);
+        assert_eq!(
+            renamed().violation(driver, &sql).is_some(),
+            stopped,
+            "{sql}"
+        );
+        stopped
     }
 
     #[test]
@@ -429,6 +503,17 @@ mod tests {
             Driver::Postgres,
             r#"delete from "projects" where "projects"."id" = $1"#
         ));
+    }
+
+    #[test]
+    fn a_table_with_its_own_columns_ignores_the_default_names() {
+        for sql in [
+            "select * from projects where tenant_id = ?",
+            "update projects set name = ? where id = ?",
+            "insert into projects (tenant_id, name) values (?, ?)",
+        ] {
+            assert!(renamed().violation(Driver::Sqlite, sql).is_some(), "{sql}");
+        }
     }
 
     #[test]

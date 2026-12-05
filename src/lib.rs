@@ -6,6 +6,7 @@
 //! - **One database.** Tenant rows share tables and carry a `tenant_id`. Name those tables with
 //!   [`TenantryServiceProvider::tenant_table`], and filter queries with [`scope`]. A query on a
 //!   tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
+//!   A [`TenantTable`] gives the column another name.
 //! - **A database for each tenant.** Describe the databases with
 //!   [`TenantryServiceProvider::tenant_database`]. In [`run`], the tenant's database is the
 //!   default connection, and [`migrate`] builds it.
@@ -36,6 +37,7 @@ use laravel::foundation::ServiceProvider;
 use self::database::Database;
 pub use self::database::migrate;
 use self::guard::Guard;
+pub use self::guard::TenantTable;
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant};
 pub use self::registry::{Tenant, TenantCreated, TenantDeleted, tenant};
@@ -74,7 +76,7 @@ pub struct TenantryServiceProvider {
 /// read it from any code of the application.
 #[derive(Clone, Default)]
 struct Tenancy {
-    tables: Vec<String>,
+    tables: Vec<TenantTable>,
     database: Option<Database>,
     resolvers: Vec<Arc<dyn Stored>>,
     /// `CENTRAL_DOMAINS`, in lower case.
@@ -94,8 +96,18 @@ impl TenantryServiceProvider {
     /// an insert must set it. A statement that doesn't fails with an [`Error`] before it reaches
     /// the database, unless it runs in [`central`]. An update or delete of one row by its `id`
     /// also passes, because that is how a model saves and deletes itself.
+    ///
+    /// A [`TenantTable`] names other columns:
+    ///
+    /// ```
+    /// use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+    ///
+    /// TenantryServiceProvider::new()
+    ///     .tenant_table("projects")
+    ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
+    /// ```
     #[must_use]
-    pub fn tenant_table(mut self, table: impl Into<String>) -> Self {
+    pub fn tenant_table(mut self, table: impl Into<TenantTable>) -> Self {
         self.tenancy.tables.push(table.into());
         self
     }
@@ -325,19 +337,21 @@ pub enum Error {
         table: String,
         location: &'static Location<'static>,
     },
-    /// A read, update, or delete of a tenant table had no `tenant_id` condition.
+    /// A read, update, or delete of a tenant table had no condition on its tenant column.
     #[error(
-        "the query at {location} uses the tenant table `{table}` without a `tenant_id` condition; build it inside \
+        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; build it inside \
          `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
     )]
     Unscoped {
         table: String,
+        column: String,
         location: &'static Location<'static>,
     },
-    /// An insert into a tenant table set no `tenant_id`.
-    #[error("the insert at {location} into the tenant table `{table}` sets no `tenant_id`")]
+    /// An insert into a tenant table didn't set its tenant column.
+    #[error("the insert at {location} into the tenant table `{table}` sets no `{column}`")]
     UnscopedInsert {
         table: String,
+        column: String,
         location: &'static Location<'static>,
     },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.

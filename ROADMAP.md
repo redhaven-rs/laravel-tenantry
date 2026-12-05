@@ -39,7 +39,8 @@ Two questions are open in that proposal, and both matter to Tenantry:
 | GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Framework |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Framework |
 | GAP-27 | `central(..)` around each database assertion in a test. | Not decided |
-| GAP-28 | Nothing: the columns must be named `tenant_id` and `id`. | Tenantry only |
+
+GAP-28 is closed. A `TenantTable` names the tenant column and the key column of one table.
 
 ### GAP-23: a hook on each model sets `tenant_id`
 
@@ -79,17 +80,9 @@ Two questions are open in that proposal, and both matter to Tenantry:
 - **Options.** (a) Keep the wrapper. It is one call, and it says that the count spans tenants. (b) Tenantry adds test helpers that take a tenant. (c) The framework lets a test mark its own assertions, and the guard skips them.
 - **Plan.** Decide after model-wide scopes exist. Option (a) costs nothing.
 
-### GAP-28: the column names are fixed
-
-- **Today.** The guard looks for a column named `tenant_id`, and passes an update or delete by a column named `id`. The names are the constants `TENANT_COLUMN` and `KEY` in `src/guard.rs`.
-- **Needs.** Nothing from the framework. Tenantry can do this now.
-- **Plan.** `tenant_table("projects")` keeps both defaults. A second form names the columns for one table, such as `tenant_table_with("projects", "team_id", "uuid")`. The guard holds the two names for each table, and the error messages name the real column. `scope` already takes any column.
-- **Done when.** A table with a `team_id` column passes the guard tests that `projects` passes today.
-
 ## Order of work
 
-1. GAP-28, at any time.
-2. GAP-25 and GAP-26 (without jobs), as soon as model-wide scopes exist. They need no answer to the two open questions beyond `central`.
-3. GAP-23 and GAP-24, when the scope can set a default and can read its value when the query runs.
-4. GAP-26 for jobs, with GAP-13.
-5. GAP-27, last.
+1. GAP-25 and GAP-26 (without jobs), as soon as model-wide scopes exist. They need no answer to the two open questions beyond `central`.
+2. GAP-23 and GAP-24, when the scope can set a default and can read its value when the query runs.
+3. GAP-26 for jobs, with GAP-13.
+4. GAP-27, last.

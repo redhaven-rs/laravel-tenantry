@@ -2,9 +2,9 @@ mod common;
 
 use common::{Project, User, assert_stopped, names, seed, statements};
 use laravel::db::{self, col};
-use laravel::model::update;
+use laravel::model::{create, model, update};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, central, run};
+use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
 
 fn tenant(id: i64) -> db::Condition {
     Project::tenant_id.eq(id)
@@ -144,4 +144,58 @@ async fn a_query_built_in_central_work_but_awaited_outside_it_is_stopped(
     let query = central(|| async { Project::query() }).await;
     assert_stopped!(Error::Outside { .. }, [query.get()]);
     Ok(())
+}
+
+#[model]
+struct Document {
+    #[key]
+    uuid: String,
+    team_id: i64,
+    title: String,
+}
+
+/// An application in which `documents` names its own tenant column and its own key.
+fn renamed() -> Application {
+    let documents = TenantTable::new("documents").column("team_id").key("uuid");
+    common::configure()
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_table(documents));
+        })
+        .create()
+}
+
+#[laravel::test(app = renamed)]
+async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let documents = connection.schema().create("documents", |table| {
+        table.string("uuid").primary();
+        table.big_integer("team_id");
+        table.string("title");
+    });
+    documents.await?;
+    let ours = || Document::query().filter(scope(Document::team_id));
+
+    run(1, || async {
+        let mut plan = create!(Document {
+            uuid: "a",
+            team_id: 1,
+            title: "Plan"
+        })
+        .await?;
+        assert_eq!(ours().pluck(Document::title).await?, ["Plan"]);
+        assert_eq!(run(2, || ours().count()).await?, 0);
+
+        let error = Document::query().get().await.unwrap_err();
+        assert!(error.to_string().contains("without a `team_id` condition"));
+        let stray = db::table("documents").insert(db::values! { uuid: "b", title: "Stray" });
+        let error = stray.await.unwrap_err();
+        assert!(error.to_string().contains("sets no `team_id`"));
+
+        update!(plan { title: "Final" }).await?;
+        assert_eq!(ours().pluck(Document::title).await?, ["Final"]);
+        plan.delete().await?;
+        assert_eq!(ours().count().await?, 0);
+        Ok(())
+    })
+    .await
 }

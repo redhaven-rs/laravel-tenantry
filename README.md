@@ -195,6 +195,18 @@ A token works once, for 60 seconds, and only on the tenant that it was made for.
 
 Give each tenant table a `tenant_id` column, and name the table with `tenant_table`. The `tenants` table itself isn't a tenant table.
 
+A table can name its own tenant column and its own key column. The key column is the field that the model marks with `#[key]`:
+
+```rust
+use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+
+TenantryServiceProvider::new()
+    .tenant_table("projects")
+    .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
+```
+
+The rest of this section uses `tenant_id` and `id`. For such a table, read them as the names that it gave.
+
 ### Queries
 
 `laravel_tenantry::scope` returns a condition that matches the rows of the current tenant. Put it behind a function on the model:
@@ -437,7 +449,6 @@ central(|| app.assert_database_count("projects", 1)).await;
 - The guard reads the SQL, not the bound values. It proves that a statement has a `tenant_id` condition, not that the value is the current tenant's. `scope` supplies the right value.
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - The guard doesn't see queries that you send through SQLx directly.
-- The tenant column is `tenant_id`, and the key column is `id`.
 - The registry has no update function. Change a tenant's `data` or domains with a query in `central`.
 - One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
 - A deleted tenant's files and cache values stay. Remove them in a `TenantDeleted` listener.
