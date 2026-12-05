@@ -1,0 +1,91 @@
+mod common;
+
+use common::{assert_stopped, with_provider};
+use laravel::testing::prelude::*;
+use laravel_tenantry::impersonation::{self, Impersonation};
+use laravel_tenantry::{Error, TenantryServiceProvider, by, run, tenants};
+
+/// An application with the tenants `acme` and `globex`.
+fn app() -> Application {
+    with_provider(TenantryServiceProvider::new().identify(by::domain()))
+}
+
+async fn tenants() -> laravel::Result<()> {
+    tenants::create("acme").await?;
+    tenants::create("globex").await?;
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn a_token_logs_in_one_user_of_its_tenant_once(_app: Application) -> laravel::Result<()> {
+    tenants().await?;
+
+    let token = impersonation::start("acme", 5, "/dashboard").await?;
+
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        run("acme", || impersonation::finish(&token)).await?,
+        Impersonation {
+            user_id: "5".to_owned(),
+            redirect: "/dashboard".to_owned(),
+        }
+    );
+    assert_stopped!(
+        Error::InvalidImpersonation,
+        [run("acme", || impersonation::finish(&token))]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn a_token_does_not_work_on_another_tenant(_app: Application) -> laravel::Result<()> {
+    tenants().await?;
+    let token = impersonation::start("acme", 5, "/").await?;
+
+    assert_stopped!(
+        Error::InvalidImpersonation,
+        [
+            run("globex", || impersonation::finish(&token)),
+            // The failed attempt used the token up.
+            run("acme", || impersonation::finish(&token)),
+            run("acme", || impersonation::finish("no-such-token")),
+        ]
+    );
+    assert_stopped!(Error::NoTenant, [impersonation::finish(&token)]);
+    assert_stopped!(
+        Error::UnknownTenant { .. },
+        [impersonation::start("nobody", 5, "/")]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn a_token_expires_after_a_minute(app: Application) -> laravel::Result<()> {
+    tenants().await?;
+    let fresh = impersonation::start("acme", 5, "/").await?;
+    let stale = impersonation::start("acme", 6, "/").await?;
+
+    app.travel(59.seconds());
+    assert_eq!(
+        run("acme", || impersonation::finish(&fresh)).await?.user_id,
+        "5"
+    );
+
+    app.travel(2.seconds());
+    assert_stopped!(
+        Error::InvalidImpersonation,
+        [run("acme", || impersonation::finish(&stale))]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn a_deleted_tenant_loses_its_tokens(app: Application) -> laravel::Result<()> {
+    tenants().await?;
+    impersonation::start("acme", 5, "/").await?;
+
+    tenants::delete("acme").await?;
+
+    app.assert_database_count("tenant_impersonations", 0).await;
+    Ok(())
+}

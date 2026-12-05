@@ -6,14 +6,22 @@
 //! - **One database.** Tenant rows share tables and carry a `tenant_id`. Name those tables with
 //!   [`TenantryServiceProvider::tenant_table`], and filter queries with [`scope`]. A query on a
 //!   tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
+//!   A [`TenantTable`] gives the column another name.
 //! - **A database for each tenant.** Describe the databases with
 //!   [`TenantryServiceProvider::tenant_database`]. In [`run`], the tenant's database is the
 //!   default connection, and [`migrate`] builds it.
 //!
 //! [`central`] runs work that spans tenants.
+//!
+//! [`TenantryServiceProvider::identify`] finds the tenant of each request, and [`tenants`] holds the
+//! tenants that the application knows.
 
+mod commands;
 mod database;
 mod guard;
+mod identify;
+pub mod impersonation;
+mod registry;
 mod tenant;
 
 use std::panic::Location;
@@ -29,7 +37,21 @@ use laravel::foundation::ServiceProvider;
 use self::database::Database;
 pub use self::database::migrate;
 use self::guard::Guard;
-pub use self::tenant::{central, id, run, scope};
+pub use self::guard::TenantTable;
+use self::identify::{By, Stored};
+pub use self::identify::{Resolver, by, require_central, require_tenant};
+pub use self::registry::{Tenant, TenantCreated, TenantDeleted, tenant};
+pub use self::tenant::{central, channel, id, is, key, path, run, scope, spawn};
+
+/// The tenants that the application knows. They live in the `tenants` and `domains` tables of
+/// the application's own database, which Tenantry's migration creates.
+pub mod tenants {
+    pub use crate::registry::{
+        Create, all, create, delete, down, find, find_or_fail, for_domain, up,
+    };
+}
+
+laravel::db::migrations!(fn registry_migrations = "database/migrations");
 
 /// Sets up tenancy for an application.
 ///
@@ -44,14 +66,21 @@ pub use self::tenant::{central, id, run, scope};
 #[derive(Default)]
 pub struct TenantryServiceProvider {
     tenancy: Tenancy,
+    /// A connection that the application set before the tenant database.
+    connection: Option<database::Resolver>,
+    /// A resolver reads the host of the request, so any host can be a tenant's.
+    any_host: bool,
 }
 
 /// How the application keeps its tenants apart. It's a configuration section, so that [`run`] can
 /// read it from any code of the application.
 #[derive(Clone, Default)]
 struct Tenancy {
-    tables: Vec<String>,
+    tables: Vec<TenantTable>,
     database: Option<Database>,
+    resolvers: Vec<Arc<dyn Stored>>,
+    /// `CENTRAL_DOMAINS`, in lower case.
+    central_domains: Option<Vec<String>>,
 }
 
 impl TenantryServiceProvider {
@@ -67,49 +96,146 @@ impl TenantryServiceProvider {
     /// an insert must set it. A statement that doesn't fails with an [`Error`] before it reaches
     /// the database, unless it runs in [`central`]. An update or delete of one row by its `id`
     /// also passes, because that is how a model saves and deletes itself.
+    ///
+    /// A [`TenantTable`] names other columns:
+    ///
+    /// ```
+    /// use laravel_tenantry::{TenantTable, TenantryServiceProvider};
+    ///
+    /// TenantryServiceProvider::new()
+    ///     .tenant_table("projects")
+    ///     .tenant_table(TenantTable::new("documents").column("team_id").key("uuid"));
+    /// ```
     #[must_use]
-    pub fn tenant_table(mut self, table: impl Into<String>) -> Self {
+    pub fn tenant_table(mut self, table: impl Into<TenantTable>) -> Self {
         self.tenancy.tables.push(table.into());
         self
     }
 
-    /// Gives each tenant a database of its own. `connection` returns how to reach the database of
-    /// the tenant with the given ID, and `migrations` build it when you call [`migrate`].
+    /// Finds the tenant of each request in the `web` and `api` groups, and runs the request as
+    /// that tenant. [`by`] has the resolvers.
     ///
-    /// ```ignore
-    /// use laravel::config::database::ConnectionConfig;
-    /// use laravel_tenantry::TenantryServiceProvider;
+    /// ```no_run
+    /// use laravel_tenantry::{TenantryServiceProvider, by};
     ///
-    /// TenantryServiceProvider::new().tenant_database(
-    ///     laravel::db::migrations!("database/migrations/tenant"),
-    ///     |tenant| ConnectionConfig::new(format!("sqlite://storage/tenants/{tenant}.sqlite?mode=rwc")),
-    /// );
+    /// TenantryServiceProvider::new()
+    ///     .identify(by::domain())
+    ///     .identify(by::header("X-Tenant"));
     /// ```
     ///
-    /// Each tenant's connection stays open once [`run`] has used it, so give `connection` a small
-    /// `max_connections` when the application has many tenants.
+    /// The resolvers run in the order of the calls, and the first one that finds a tenant wins.
+    /// A request that names a tenant that doesn't exist gets a 404. A request that names no
+    /// tenant runs in [`central`], so put [`require_tenant`] on the routes of the tenants.
+    ///
+    /// The central domains serve the application itself. They are the host of `APP_URL`, or the
+    /// hosts in `CENTRAL_DOMAINS`, with commas between them.
+    ///
+    /// A session stays with the tenant that started it. With a resolver that reads the host,
+    /// the application trusts every host, because a host without a tenant gets a 404.
     #[must_use]
-    pub fn tenant_database(
-        mut self,
-        migrations: Migrations,
-        connection: impl Fn(&str) -> ConnectionConfig + Send + Sync + 'static,
-    ) -> Self {
+    pub fn identify(mut self, resolver: impl Resolver) -> Self {
+        self.any_host |= By::reads_host(&resolver);
+        self.tenancy.resolvers.push(Arc::new(resolver));
+        self
+    }
+
+    /// Gives each tenant a database of its own, which `migrations` build.
+    ///
+    /// ```ignore
+    /// use laravel_tenantry::TenantryServiceProvider;
+    ///
+    /// laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+    ///
+    /// TenantryServiceProvider::new().tenant_database(tenant_migrations());
+    /// ```
+    ///
+    /// A tenant uses the application's own connection, with the database `tenant_` and its ID,
+    /// such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. The application's
+    /// connection must be a URL, as `DATABASE_URL` is. For another connection, call
+    /// [`tenant_connection`](Self::tenant_connection).
+    ///
+    /// [`tenants::create`] creates and migrates the database of a new tenant.
+    #[must_use]
+    pub fn tenant_database(mut self, migrations: Migrations) -> Self {
         self.tenancy.database = Some(Database {
             migrations,
-            connection: Arc::new(connection),
+            connection: self.connection.take(),
+            prefix: "tenant_".to_owned(),
         });
+        self
+    }
+
+    /// Replaces the connection that [`tenant_database`](Self::tenant_database) gives a tenant,
+    /// for a tenant whose database is on another server or has its own credentials.
+    ///
+    /// ```ignore
+    /// TenantryServiceProvider::new()
+    ///     .tenant_database(tenant_migrations())
+    ///     .tenant_connection(|tenant| {
+    ///         let host: String = tenant.get("database_host").unwrap_or("db".to_owned());
+    ///         ConnectionConfig::new(format!("postgres://app@{host}/tenant_{}", tenant.id))
+    ///     });
+    /// ```
+    ///
+    /// `connection` runs once for each tenant, when the tenant's database is first used. The
+    /// tenant must be in the `tenants` table.
+    #[must_use]
+    pub fn tenant_connection(
+        mut self,
+        connection: impl Fn(&Tenant) -> ConnectionConfig + Send + Sync + 'static,
+    ) -> Self {
+        let connection: database::Resolver = Arc::new(connection);
+        match &mut self.tenancy.database {
+            Some(database) => database.connection = Some(connection),
+            None => self.connection = Some(connection),
+        }
         self
     }
 }
 
 impl ServiceProvider for TenantryServiceProvider {
-    fn config(&self, config: &mut Config, _: &Env) {
-        config.set(self.tenancy.clone());
+    fn config(&self, config: &mut Config, env: &Env) {
+        let mut tenancy = self.tenancy.clone();
+        if let Some(domains) = env.get::<String>("CENTRAL_DOMAINS") {
+            let domains = domains
+                .split(',')
+                .map(|domain| domain.trim().to_ascii_lowercase());
+            tenancy.central_domains = Some(domains.filter(|domain| !domain.is_empty()).collect());
+        }
+        if let Some(database) = &mut tenancy.database {
+            if let Some(prefix) = env.get("TENANT_DATABASE_PREFIX") {
+                database.prefix = prefix;
+            }
+            keep_central(config);
+        }
+        config.set(tenancy);
     }
 
     fn register(&self, app: &mut Registrar) {
+        let identifies = !self.tenancy.resolvers.is_empty();
+        if identifies || self.tenancy.database.is_some() {
+            app.migrations().add(registry_migrations());
+            app.commands().add::<commands::List>();
+            app.commands().add::<commands::Seed>();
+            app.commands().add::<commands::Down>();
+            app.commands().add::<commands::Up>();
+        }
         if self.tenancy.database.is_some() {
-            app.commands().add::<database::Migrate>();
+            app.commands().add::<commands::Migrate>();
+        }
+        if identifies {
+            let middleware = app.middleware();
+            if self.any_host {
+                middleware.trust_hosts(["*"]);
+            }
+            // Identification is first, so that the session and the handler both run as the tenant.
+            middleware.web(|web| {
+                web.prepend(identify::identify)
+                    .append(identify::keep_sessions_apart);
+            });
+            middleware.api(|api| {
+                api.prepend(identify::identify);
+            });
         }
     }
 
@@ -125,19 +251,77 @@ impl ServiceProvider for TenantryServiceProvider {
     }
 }
 
+/// Keeps the queue's jobs, its failed jobs, its batches, and the workflow runs in the
+/// application's own database. Without a connection of their own, they follow the default
+/// connection into the database of each tenant, and a worker, which has no tenant, never sees
+/// them. A connection that the application chose stays.
+fn keep_central(config: &mut Config) {
+    use laravel::config::queue::{ConnectionConfig as Queue, FailedJobs};
+    use laravel::config::workflow::StoreConfig as Store;
+
+    let central = || config.database.default.clone();
+    for queue in config.queue.connections.values_mut() {
+        if let Queue::Database(queue) = queue {
+            queue.connection.get_or_insert_with(central);
+        }
+    }
+    if let FailedJobs::Database(failed) = &mut config.queue.failed {
+        failed.connection.get_or_insert_with(central);
+    }
+    config.queue.batches.connection.get_or_insert_with(central);
+    for store in config.workflow.stores.values_mut() {
+        if let Store::Database(store) = store {
+            store.connection.get_or_insert_with(central);
+        }
+    }
+}
+
 /// Why tenancy stopped some work.
 #[derive(Debug, thiserror::Error, Status)]
-#[status(500)]
 pub enum Error {
     /// [`id`] ran outside [`run`].
     #[error("no tenant is active; run this work in `laravel_tenantry::run`")]
     NoTenant,
     /// [`id`] asked for a type that the tenant's ID isn't.
     #[error("the tenant ID `{id}` isn't of the requested type")]
-    MismatchedId {
-        id: String,
-        source: serde_json::Error,
-    },
+    MismatchedId { id: String },
+    /// A tenant ID can't name a database. The message leaves the ID out, because it can come from
+    /// outside the application.
+    #[error("a tenant ID has 1 to 63 letters, digits, `-`, or `_`")]
+    InvalidId,
+    /// No tenant has this ID.
+    #[error("the tenant `{id}` doesn't exist")]
+    #[status(404)]
+    UnknownTenant { id: String },
+    /// A request names a tenant that doesn't exist. The message leaves the name out, because it
+    /// comes from outside the application.
+    #[error("the request is for a tenant that doesn't exist")]
+    #[status(404)]
+    Unidentified,
+    /// A request is for a tenant that is [down](tenants::down) for maintenance.
+    #[error("the tenant is down for maintenance")]
+    #[status(503)]
+    Down,
+    /// [`impersonation::finish`] got a token that doesn't exist, that expired, that was used, or
+    /// that is for another tenant.
+    #[error("the impersonation token isn't valid")]
+    #[status(403)]
+    InvalidImpersonation,
+    /// [`tenants::create`] got the ID of a tenant that exists.
+    #[error("the tenant `{id}` already exists")]
+    #[status(409)]
+    TenantExists { id: String },
+    /// [`tenants::create`] got a domain that serves a tenant.
+    #[error("the domain `{domain}` already serves a tenant")]
+    #[status(409)]
+    DomainTaken { domain: String },
+    /// Tenantry reads and replaces the database name in a connection's URL, and the connection
+    /// isn't a URL that names a database.
+    #[error(
+        "the database connection isn't a URL that names a database, such as `DATABASE_URL`; give each tenant its \
+         connection with `TenantryServiceProvider::tenant_connection`"
+    )]
+    NotAUrl,
     /// [`migrate`] ran in an application without a
     /// [tenant database](TenantryServiceProvider::tenant_database).
     #[error(
@@ -153,19 +337,21 @@ pub enum Error {
         table: String,
         location: &'static Location<'static>,
     },
-    /// A read, update, or delete of a tenant table had no `tenant_id` condition.
+    /// A read, update, or delete of a tenant table had no condition on its tenant column.
     #[error(
-        "the query at {location} uses the tenant table `{table}` without a `tenant_id` condition; build it inside \
+        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; build it inside \
          `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
     )]
     Unscoped {
         table: String,
+        column: String,
         location: &'static Location<'static>,
     },
-    /// An insert into a tenant table set no `tenant_id`.
-    #[error("the insert at {location} into the tenant table `{table}` sets no `tenant_id`")]
+    /// An insert into a tenant table didn't set its tenant column.
+    #[error("the insert at {location} into the tenant table `{table}` sets no `{column}`")]
     UnscopedInsert {
         table: String,
+        column: String,
         location: &'static Location<'static>,
     },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.

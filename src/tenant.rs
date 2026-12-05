@@ -1,12 +1,12 @@
 //! The tenant that the current work runs as.
 
 use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
 
 use laravel::db::{self, Condition, IntoExpr};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
+use crate::registry::Tenant;
 use crate::{Error, database};
 
 tokio::task_local! {
@@ -15,7 +15,8 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) enum Scope {
-    Tenant(Id),
+    /// The tenant, with its row when the code that entered the tenant had it.
+    Tenant(Id, Option<Arc<Tenant>>),
     Central,
 }
 
@@ -25,61 +26,92 @@ impl Scope {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Id {
-    Int(i64),
-    Text(String),
-}
+/// A tenant's ID. It is text that can name a database, so `007` and `7` are two tenants.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Id(Arc<str>);
 
 impl Id {
-    fn of(tenant: impl Serialize) -> Self {
-        let id = match serde_json::to_value(tenant) {
-            Ok(Value::String(text)) => Some(Self::Text(text)),
-            Ok(Value::Number(number)) => number.as_i64().map(Self::Int),
-            _ => None,
-        };
-        id.expect("a tenant ID must serialize to a string or an integer")
+    const MAX_LENGTH: usize = 63;
+
+    pub(crate) fn new(text: &str) -> Result<Self, Error> {
+        let names_a_database =
+            |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+        if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(names_a_database) {
+            return Err(Error::InvalidId);
+        }
+
+        Ok(Self(text.into()))
     }
 
-    /// Reads an ID that was typed as text, such as a command's argument.
-    pub(crate) fn parse(text: &str) -> Self {
-        text.parse()
-            .map_or_else(|_| Self::Text(text.to_owned()), Self::Int)
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The ID as a number, when it is how that number is written. `scope` then compares a
+    /// numeric `tenant_id` column with a number.
+    fn as_number(&self) -> Option<i64> {
+        let number: i64 = self.0.parse().ok()?;
+        (number.to_string() == *self.0).then_some(number)
     }
 }
 
 impl fmt::Display for Id {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Int(id) => id.fmt(formatter),
-            Self::Text(id) => id.fmt(formatter),
-        }
+        self.0.fmt(formatter)
     }
 }
 
 /// Runs `work` as the tenant with the ID `tenant`, such as the rest of a request.
 ///
+/// ```no_run
+/// # use laravel::model::model;
+/// # #[model]
+/// # pub struct Note { pub id: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let notes = laravel_tenantry::run("acme", || Note::query().count()).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// Inside `work`, [`id`] returns the tenant's ID and [`scope`] filters on it. With a
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
 /// also the default connection of `work`.
 ///
+/// `work` is a closure, because a query picks its connection when it is built. The closure runs
+/// as the tenant, so what it builds belongs to the tenant.
+///
 /// Only work awaited inside `work` runs as the tenant. A task spawned from `work` does not, so
-/// call `run` again inside the task.
+/// spawn it with [`spawn`].
 ///
 /// # Panics
 ///
-/// Panics if `tenant` doesn't serialize to a string or an integer.
-pub async fn run<T>(tenant: impl Serialize, work: impl IntoFuture<Output = T>) -> T {
-    run_as(Id::of(tenant), work.into_future()).await
+/// Panics if `tenant` can't be a tenant ID: 1 to 63 letters, digits, `-`, or `_`.
+pub async fn run<T, F, W>(tenant: impl ToString, work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    let id = Id::new(&tenant.to_string()).unwrap_or_else(|error| panic!("{error}"));
+
+    run_as(id, None, work).await
 }
 
-pub(crate) async fn run_as<T>(id: Id, work: impl Future<Output = T>) -> T {
-    let connection = database::connect(&id);
-    let work = SCOPE.scope(Scope::Tenant(id), work);
-    match connection {
-        Some(connection) => db::using_connection(connection, work).await,
-        None => work.await,
+pub(crate) async fn run_as<T, F, W>(id: Id, tenant: Option<Arc<Tenant>>, work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    let connection = database::connection(&id);
+    if let Some(connection) = &connection
+        && !database::is_registered(connection)
+        && let Err(error) = Box::pin(database::register(&id, tenant.as_deref())).await
+    {
+        // The work still runs on the tenant's connection. Without a registration, each of its
+        // queries fails, and none reaches another database.
+        laravel::report(error);
     }
+
+    enter(Scope::Tenant(id, tenant), connection, work).await
 }
 
 /// Runs `work` as no tenant, for work that spans tenants, such as a report across all of them.
@@ -87,20 +119,136 @@ pub(crate) async fn run_as<T>(id: Id, work: impl Future<Output = T>) -> T {
 /// Inside `work`, queries on [tenant tables](crate::TenantryServiceProvider::tenant_table) need no
 /// tenant, [`scope`] doesn't filter, and the default connection is the application's own again.
 ///
-/// Only work awaited inside `work` runs this way. A task spawned from `work` does not.
-pub async fn central<T>(work: impl IntoFuture<Output = T>) -> T {
-    let work = SCOPE.scope(Scope::Central, work.into_future());
-    match database::central() {
-        Some(connection) => db::using_connection(connection, work).await,
-        None => work.await,
+/// Only work awaited inside `work` runs this way. A task spawned from `work` does not, so spawn
+/// it with [`spawn`].
+pub async fn central<T, F, W>(work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    enter(Scope::Central, database::central(), work).await
+}
+
+/// Runs `work` in `scope`, with `connection` as the default connection.
+async fn enter<T, F, W>(scope: Scope, connection: Option<String>, work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    let work = SCOPE.scope(scope, async move { work().await });
+
+    // Each scope keeps a copy of the future that it wraps, so the stack of a caller would grow
+    // with every nested `run`. The box keeps that growth on the heap.
+    match connection {
+        Some(connection) => Box::pin(db::using_connection(connection, work)).await,
+        None => Box::pin(work).await,
     }
+}
+
+/// Spawns `work` as a task that runs as the same tenant, or in the same [`central`] work, as the
+/// code that calls it. [`laravel::task::spawn`] alone keeps the database connection, but not the
+/// tenant.
+pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match Scope::current() {
+        Some(scope) => laravel::task::spawn(SCOPE.scope(scope, work)),
+        None => laravel::task::spawn(work),
+    }
+}
+
+/// Returns `name` as a key of the current tenant, such as `tenant:acme:settings`, for a store
+/// that the tenants share: the cache, a lock, or a rate limiter. The framework has no cache
+/// prefix for each tenant, so each key needs this call.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel::cache;
+/// use laravel_tenantry::key;
+///
+/// let settings: Option<String> = cache::get(&key("settings")).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Outside a tenant, it returns `name`, which no tenant's key equals.
+#[must_use]
+pub fn key(name: impl AsRef<str>) -> String {
+    match current() {
+        Ok(id) => format!("tenant:{id}:{}", name.as_ref()),
+        Err(_) => name.as_ref().to_owned(),
+    }
+}
+
+/// Returns `path` in the directory of the current tenant, such as `tenants/acme/photos`, for a
+/// disk that the tenants share. The framework has no disk root for each tenant, so each path
+/// needs this call.
+///
+/// ```no_run
+/// # async fn example(photo: laravel::http::UploadedFile) -> laravel::Result<()> {
+/// let stored = photo.store(&laravel_tenantry::path("photos")).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Outside a tenant, it returns `path`.
+#[must_use]
+pub fn path(path: impl AsRef<str>) -> String {
+    let path = path.as_ref();
+    match current() {
+        Ok(id) => format!("tenants/{id}/{}", path.trim_start_matches('/')),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// Returns `name` as a broadcast channel of the current tenant, such as `tenants.acme.orders.5`.
+/// One broadcast server carries the channels of every tenant, so each channel of a tenant needs
+/// this call, or a `tenants.{tenant_id}.` prefix in the event's `broadcast` attribute.
+///
+/// ```no_run
+/// # async fn example(export_id: i64) -> laravel::Result<()> {
+/// use laravel::broadcast;
+/// use laravel_tenantry::channel;
+/// use serde_json::json;
+///
+/// broadcast::private(channel(format!("exports.{export_id}")))
+///     .send("export.progress", json!({ "percent": 75 }))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Register the channel as `tenants.{tenant}.exports.{export}`, and check the tenant with [`is`]
+/// in its callback. Outside a tenant, it returns `name`.
+#[must_use]
+pub fn channel(name: impl AsRef<str>) -> String {
+    match current() {
+        Ok(id) => format!("tenants.{id}.{}", name.as_ref()),
+        Err(_) => name.as_ref().to_owned(),
+    }
+}
+
+/// Returns whether the current work runs as the tenant with the ID `tenant`. Use it to check a
+/// tenant ID that the client sent, such as the `{tenant}` of a broadcast channel.
+///
+/// ```no_run
+/// # use laravel::routing::Params;
+/// async fn exports(Params((tenant, _export)): Params<(String, i64)>) -> bool {
+///     laravel_tenantry::is(&tenant)
+/// }
+/// ```
+#[must_use]
+pub fn is(tenant: impl ToString) -> bool {
+    current().is_ok_and(|id| id.as_str() == tenant.to_string())
 }
 
 /// Returns the ID of the tenant the current work [runs](run) as.
 ///
 /// ```no_run
 /// # fn example() -> laravel::Result<()> {
-/// let tenant: i64 = laravel_tenantry::id()?;
+/// let tenant: String = laravel_tenantry::id()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -108,21 +256,20 @@ pub async fn central<T>(work: impl IntoFuture<Output = T>) -> T {
 /// # Errors
 ///
 /// Returns an error when no tenant is active, or when the ID isn't a `T`.
-pub fn id<T: DeserializeOwned>() -> laravel::Result<T> {
-    let Some(Scope::Tenant(id)) = Scope::current() else {
-        return Err(Error::NoTenant.into());
-    };
-    let value = match &id {
-        Id::Int(id) => Value::from(*id),
-        Id::Text(id) => Value::from(id.as_str()),
-    };
-    serde_json::from_value(value).map_err(|source| {
-        Error::MismatchedId {
-            id: id.to_string(),
-            source,
-        }
-        .into()
-    })
+pub fn id<T: FromStr>() -> laravel::Result<T> {
+    let id = current()?;
+
+    id.as_str()
+        .parse()
+        .map_err(|_| Error::MismatchedId { id: id.to_string() }.into())
+}
+
+/// The tenant that the current work runs as.
+pub(crate) fn current() -> Result<Id, Error> {
+    match Scope::current() {
+        Some(Scope::Tenant(id, _)) => Ok(id),
+        _ => Err(Error::NoTenant),
+    }
 }
 
 /// Returns the condition that `column` holds the ID of the current tenant.
@@ -145,8 +292,10 @@ pub fn id<T: DeserializeOwned>() -> laravel::Result<T> {
 /// In [`central`] work, the condition matches every row. Outside both, it matches no row.
 pub fn scope(column: impl IntoExpr) -> Condition {
     match Scope::current() {
-        Some(Scope::Tenant(Id::Int(id))) => column.into_expr().eq(id),
-        Some(Scope::Tenant(Id::Text(id))) => column.into_expr().eq(id),
+        Some(Scope::Tenant(id, _)) => match id.as_number() {
+            Some(number) => column.into_expr().eq(number),
+            None => column.into_expr().eq(id.to_string()),
+        },
         Some(Scope::Central) => db::all(None::<Condition>),
         None => db::any(None::<Condition>),
     }
