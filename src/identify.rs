@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::pin::Pin;
 
+use laravel::http::middleware::Throttle;
 use laravel::http::{Next, Request, Response, middleware};
 
 use crate::registry::{self, Tenant};
@@ -207,17 +208,7 @@ impl Resolver for By {
 /// below a central domain and `subdomains` is set, and all of it when `domains` is set.
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {
     let host = host.to_ascii_lowercase();
-    let config = laravel::config();
-    let tenancy = config.get::<Tenancy>();
-    let app_host;
-    // The central domains are `CENTRAL_DOMAINS`, or the host of `APP_URL`.
-    let central = match tenancy.and_then(|tenancy| tenancy.central_domains.as_deref()) {
-        Some(domains) => domains,
-        None => {
-            app_host = host_of(&config.app.url).map(str::to_ascii_lowercase);
-            app_host.as_slice()
-        }
-    };
+    let central = central_domains();
     if central.contains(&host) {
         return Ok(None);
     }
@@ -235,6 +226,20 @@ fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>,
 }
 
 /// The host of `url`, without its port.
+/// The domains that serve the application itself, in lower case: `CENTRAL_DOMAINS`, or the host
+/// of `APP_URL`.
+pub(crate) fn central_domains() -> Vec<String> {
+    let config = laravel::config();
+    let tenancy = config.get::<Tenancy>();
+    match tenancy.and_then(|tenancy| tenancy.central_domains.clone()) {
+        Some(domains) => domains,
+        None => {
+            let app_host = host_of(&config.app.url).map(str::to_ascii_lowercase);
+            app_host.into_iter().collect()
+        }
+    }
+}
+
 fn host_of(url: &str) -> Option<&str> {
     let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
     let host = authority
@@ -318,6 +323,36 @@ pub async fn require_tenant(request: Request, next: Next) -> laravel::Result<Res
     }
 
     Ok(next.run(request).await)
+}
+
+/// Counts the requests of a route with `throttle`, for each tenant apart. The framework's
+/// `Throttle` counts a client by user ID or by IP address only, so two tenants that share a cache
+/// store share one count for the user `1`.
+///
+/// ```no_run
+/// # use laravel::routing::Router;
+/// # async fn store() {}
+/// # fn web(route: &mut Router) {
+/// use laravel::http::middleware::Throttle;
+///
+/// route
+///     .post("/uploads", store)
+///     .middleware(laravel_tenantry::throttle("uploads", Throttle::per_minute(60)));
+/// # }
+/// ```
+///
+/// `bucket` names what the routes count, as `Throttle::bucket` does. It replaces a bucket of
+/// `throttle`. A request that no tenant serves counts in the bucket without a tenant.
+#[middleware]
+pub async fn throttle(
+    request: Request,
+    next: Next,
+    bucket: &'static str,
+    throttle: Throttle,
+) -> laravel::Result<Response> {
+    let throttle = throttle.bucket(tenant::key(bucket));
+
+    throttle.handle(request, next).await
 }
 
 /// Stops a request that a tenant serves with a 404. Put it on the routes of the central

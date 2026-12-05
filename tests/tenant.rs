@@ -1,10 +1,13 @@
 mod common;
 
 use common::{Project, User, assert_stopped, names, seed};
+use laravel::event::Event;
 use laravel::model::create;
-use laravel::queue::{Queueable, job};
+use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{Error, central, channel, id, is, key, path, run, scope};
+use laravel_tenantry::{
+    Error, TenantEntered, TenantLeft, central, channel, id, in_tenant, is, key, path, run, scope,
+};
 
 /// The names of the current tenant's projects.
 async fn ours() -> laravel::Result<Vec<String>> {
@@ -172,6 +175,75 @@ async fn a_job_runs_as_the_tenant_that_it_carries(app: Application) -> laravel::
     app.job(rename(None)).await.assert_failed_with::<Error>();
     assert_eq!(names().await?, ["Ours", "Ours", "Gamma"]);
     Ok(())
+}
+
+#[derive(Queueable)]
+struct ArchiveProjects {
+    tenant_id: String,
+}
+
+#[job]
+impl ArchiveProjects {
+    fn middleware(&self) -> impl IntoMiddleware {
+        in_tenant(self.tenant_id.clone())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let projects = Project::query().filter(scope(Project::tenant_id));
+        projects.update().name("Archived").await?;
+        Ok(())
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn the_job_middleware_runs_a_job_as_its_tenant(app: Application) -> laravel::Result<()> {
+    seed().await?;
+    let archive = |tenant_id: &str| ArchiveProjects {
+        tenant_id: tenant_id.to_owned(),
+    };
+
+    app.job(archive("2")).await.assert_succeeded();
+    assert_eq!(names().await?, ["Alpha", "Beta", "Archived"]);
+
+    app.job(archive("a b")).await.assert_failed_with::<Error>();
+    assert_eq!(names().await?, ["Alpha", "Beta", "Archived"]);
+    Ok(())
+}
+
+static HEARD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn hear(event: &str, of: &str) {
+    let tenant = id::<String>().unwrap_or_else(|_| "no tenant".to_owned());
+    HEARD
+        .lock()
+        .unwrap()
+        .push(format!("{event} {of} as {tenant}"));
+}
+
+fn with_listeners() -> Application {
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |event: Event<TenantEntered>| hear("entered", &event.id));
+            events.listen(async |event: Event<TenantLeft>| hear("left", &event.id));
+        })
+        .create()
+}
+
+#[laravel::test(app = with_listeners)]
+async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
+    run("acme", || run(7, || async { hear("work", "7") })).await;
+    central(|| async {}).await;
+
+    assert_eq!(
+        *HEARD.lock().unwrap(),
+        [
+            "entered acme as acme",
+            "entered 7 as 7",
+            "work 7 as 7",
+            "left 7 as 7",
+            "left acme as acme",
+        ]
+    );
 }
 
 #[laravel::test(app = common::create)]

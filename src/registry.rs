@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::tenant::{self, Id, Scope};
-use crate::{Error, central, database};
+use crate::{Error, central, database, identify};
 
 /// A tenant of the application.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -83,6 +83,29 @@ impl Tenant {
 #[derive(Event)]
 pub struct TenantCreated {
     pub tenant: Tenant,
+}
+
+/// A tenant's data or domains changed, through [`update`], [`add_domain`], or [`remove_domain`].
+#[derive(Event)]
+pub struct TenantUpdated {
+    pub tenant: Tenant,
+}
+
+/// Work started to [run](crate::run) as the tenant with this ID. A listener runs as the tenant,
+/// before the work. A listener that fails is reported, and the work still runs.
+#[derive(Event)]
+#[event(at_dispatch)]
+pub struct TenantEntered {
+    pub id: String,
+}
+
+/// Work that [ran](crate::run) as the tenant with this ID ended. A listener still runs as the
+/// tenant. Work that is dropped before it ends, such as a request that the client closes,
+/// dispatches no event.
+#[derive(Event)]
+#[event(at_dispatch)]
+pub struct TenantLeft {
+    pub id: String,
 }
 
 /// A tenant was [deleted](delete), with its database.
@@ -225,8 +248,11 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 /// ```
 ///
 /// Awaiting it dispatches [`TenantCreated`]. It returns an error when the ID can't be a tenant
-/// ID, when the tenant or one of its domains exists, or when the database can't be built. A
-/// tenant whose database can't be built isn't kept.
+/// ID, when the tenant or one of its domains exists, when a domain is a central domain, or when
+/// the database can't be built. A tenant whose database can't be built isn't kept.
+///
+/// It also returns the error of a listener that fails. The tenant is kept then, because its
+/// database exists.
 pub fn create(id: impl ToString) -> Create {
     Create {
         id: id.to_string(),
@@ -258,6 +284,9 @@ impl Create {
 
     async fn run(self) -> laravel::Result<Tenant> {
         let id = Id::new(&self.id)?;
+        self.domains
+            .iter()
+            .try_for_each(|domain| serves_a_tenant(domain))?;
         let tenant = Tenant {
             id: self.id,
             data: self.data,
@@ -359,6 +388,126 @@ pub async fn delete(id: &str) -> laravel::Result<()> {
     central(|| remove(id)).await?;
     database::destroy(&Id::new(id)?, &tenant).await?;
     TenantDeleted { tenant }.dispatch().await
+}
+
+/// Changes what the application keeps about the tenant with the ID `id`, and returns the tenant.
+/// `change` gets the tenant's [`data`](Tenant::data).
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel_tenantry::tenants;
+/// use serde_json::json;
+///
+/// tenants::update("acme", |data| data["plan"] = json!("pro")).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The read and the write are one transaction that locks the tenant's row, so two changes at the
+/// same time both stay. It dispatches [`TenantUpdated`].
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, or when a query fails. It also returns the
+/// error of a listener that fails, and the change stays then. [`add_domain`] and
+/// [`remove_domain`] do the same.
+pub async fn update(id: &str, change: impl FnOnce(&mut Value) + Send) -> laravel::Result<Tenant> {
+    #[derive(db::FromRow)]
+    struct Stored {
+        #[db(json)]
+        data: Value,
+    }
+
+    central(|| {
+        db::transaction(async |_| {
+            let tenant = || db::table("tenants").filter(col("id").eq(id));
+            let stored = tenant().select(["data"]).lock_for_update();
+            let Some(Stored { mut data }) = stored.get().await?.pop() else {
+                return Err(Error::UnknownTenant { id: id.to_owned() }.into());
+            };
+            change(&mut data);
+            tenant().update(values! { data: &data }).await?;
+            Ok(())
+        })
+    })
+    .await?;
+
+    updated(id).await
+}
+
+/// Adds `domain` to the domains that serve the tenant with the ID `id`, and returns the tenant.
+/// It dispatches [`TenantUpdated`].
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, when the domain already serves a tenant, when
+/// the domain is a central domain, or when the query fails.
+pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
+    let domain = domain.as_ref().to_lowercase();
+    serves_a_tenant(&domain)?;
+    known(id.to_owned()).await?;
+    central(|| async {
+        let domains = || db::table("domains");
+        if domains().filter(col("domain").eq(&domain)).exists().await? {
+            return Err(Error::DomainTaken { domain }.into());
+        }
+        let added = domains().insert(values! { domain: &domain, tenant_id: id });
+        added.await.map(drop)
+    })
+    .await?;
+
+    updated(id).await
+}
+
+/// Removes `domain` from the domains that serve the tenant with the ID `id`, and returns the
+/// tenant. It dispatches [`TenantUpdated`]. A tenant can lose its last domain, because another
+/// [resolver](crate::by) can still find it.
+///
+/// # Errors
+///
+/// Returns an error when the tenant doesn't exist, when the domain doesn't serve the tenant, or
+/// when the query fails.
+pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
+    let domain = domain.as_ref().to_lowercase();
+    known(id.to_owned()).await?;
+    let removed = central(|| {
+        db::table("domains")
+            .filter(col("tenant_id").eq(id))
+            .filter(col("domain").eq(&domain))
+            .delete()
+    })
+    .await?;
+    if removed == 0 {
+        return Err(Error::UnknownDomain { domain }.into());
+    }
+
+    updated(id).await
+}
+
+/// Checks that `domain`, in lower case, can serve a tenant. A central domain can't, because
+/// identification gives it to the application itself.
+fn serves_a_tenant(domain: &str) -> Result<(), Error> {
+    if identify::central_domains()
+        .iter()
+        .any(|central| central == domain)
+    {
+        return Err(Error::CentralDomain {
+            domain: domain.to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Reads the tenant with the ID `id` after a change, and tells the application about it.
+async fn updated(id: &str) -> laravel::Result<Tenant> {
+    let tenant = known(id.to_owned()).await?;
+    let event = TenantUpdated {
+        tenant: tenant.clone(),
+    };
+    event.dispatch().await?;
+
+    Ok(tenant)
 }
 
 /// Takes the tenant with the ID `id` down for maintenance. Each request for the tenant then gets a

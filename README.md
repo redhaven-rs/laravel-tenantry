@@ -135,6 +135,11 @@ tenants::all().await?;
 tenants::find("acme").await?;                    // Option<Tenant>
 tenants::find_or_fail("acme").await?;            // a 404 without the tenant
 tenants::for_domain("acme.example.com").await?;  // Option<Tenant>
+
+tenants::add_domain("acme", "shop.acme.com").await?;
+tenants::remove_domain("acme", "acme.example.com").await?;
+tenants::update("acme", |data| data["plan"] = json!("pro")).await?;
+
 tenants::delete("acme").await?;
 ```
 
@@ -142,7 +147,7 @@ tenants::delete("acme").await?;
 
 With a tenant database, `create` also creates the database and migrates it. A tenant whose database can't be built isn't kept. `delete` also drops the database.
 
-`create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. Write a listener to give a new tenant its first user or its default data:
+`create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
 ```rust
 #[listener]
@@ -152,6 +157,15 @@ pub async fn add_the_first_user(event: Event<TenantCreated>) -> laravel::Result<
     Ok(())
 }
 ```
+
+Things to know:
+
+- A central domain can't serve a tenant, so `create` and `add_domain` refuse it.
+- `remove_domain` returns an error when the domain doesn't serve the tenant.
+- `remove_domain` can remove a tenant's last domain, because a header or a path can still identify the tenant.
+- When a listener fails, the function returns the listener's error. The change stays.
+
+`run` dispatches `TenantEntered` before its work and `TenantLeft` after it. Each event has the tenant's `id`, and its listeners run as the tenant. Each request of a tenant dispatches both, so keep the listeners fast. A listener that fails is reported, and the work still runs. Work that is dropped before it ends, such as a request that the client closes, dispatches no `TenantLeft`.
 
 ### Maintenance
 
@@ -309,8 +323,10 @@ Things to know:
 - An unused connection to a tenant's database closes after 60 seconds. A connection from `tenant_connection` keeps its own `idle_timeout`.
 - The queue's jobs, its failed jobs, its batches, and the workflow runs stay in the application's database. Set `DB_QUEUE_CONNECTION` and its siblings only for another choice.
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
-- Sessions and the database cache follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
-- A tenant ID that reaches `run` must come from the `tenants` table or from your code. Identification only passes IDs from the table.
+- Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
+- Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
+- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, and an unused connection closes after 60 seconds.
+- A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
 
 ## Commands
 
@@ -349,6 +365,24 @@ let link = tenant().await?.url(&link);                        // Some("https://a
 `Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
 
 Use `key` for each value in a store that the tenants share: a cache entry, a Redis key, a lock, or a rate limiter's key. The cache and the sessions in a tenant's own database need no `key`.
+
+The framework's `Throttle` middleware counts a client by user ID or by IP address only. In a shared store, the user `1` of two tenants then shares one count. `laravel_tenantry::throttle` counts each tenant apart:
+
+```rust
+route
+    .post("/uploads", uploads::store)
+    .middleware(laravel_tenantry::throttle("uploads", Throttle::per_minute(60)));
+```
+
+A throttle in the global middleware runs before identification, so it can't count each tenant apart.
+
+A mail view of the framework links its header to `APP_URL`, which no tenant serves. Give the view the tenant's URL, and replace the `header` block:
+
+```html
+{% block header %}{{ mail.header(app_name, home, logo=mail_logo) }}{% endblock %}
+```
+
+Here `home` is a field of the mailable that holds `tenant().await?.url("")`.
 
 ## Broadcast channels
 
@@ -393,7 +427,7 @@ async fn order(Params((tenant, order)): Params<(String, i64)>, user: Authenticat
 
 ## Queued jobs
 
-A job doesn't get the tenant of the code that dispatches it. Give the job the tenant's ID, and call `run` in `handle`:
+A job doesn't get the tenant of the code that dispatches it. Give the job the tenant's ID, and name the `in_tenant` middleware. `handle` then runs as the tenant:
 
 ```rust
 #[derive(Queueable)]
@@ -403,18 +437,27 @@ pub struct ArchiveProjects {
 
 #[job]
 impl ArchiveProjects {
-    async fn handle(self) -> laravel::Result<()> {
-        laravel_tenantry::run(self.tenant_id, async || {
-            Project::ours().update().name("Archived").await?;
+    fn middleware(&self) -> impl IntoMiddleware {
+        laravel_tenantry::in_tenant(self.tenant_id.clone())
+    }
 
-            Ok(())
-        })
-        .await
+    async fn handle(self) -> laravel::Result<()> {
+        Project::ours().update().name("Archived").await?;
+
+        Ok(())
     }
 }
+
+ArchiveProjects { tenant_id: laravel_tenantry::id()? }.dispatch().await?;
 ```
 
-A job that runs inline, as the `sync` queue connection does in tests, does inherit the dispatcher's tenant. A job on a worker doesn't. Without its own `run`, such a job passes your tests and fails on the worker.
+Things to know:
+
+- A job that runs inline, as the `sync` queue connection does in tests, does inherit the dispatcher's tenant. A job on a worker doesn't. Without the middleware, such a job passes your tests and fails on the worker.
+- The worker reads a model in a field of the job before the middleware runs. Carry the ID of a tenant's model, and read the model in `handle`.
+- The `failed` function of a job runs with no tenant. Call `laravel_tenantry::run` there.
+
+Tenantry doesn't carry the tenant for you. The framework copies the context values of a request into each job, but one request has one set of values. Two tenants that run at the same time in one request, such as with `join!`, would share it, and a job could get the wrong tenant.
 
 ## Testing
 
@@ -449,7 +492,6 @@ central(|| app.assert_database_count("projects", 1)).await;
 - The guard reads the SQL, not the bound values. It proves that a statement has a `tenant_id` condition, not that the value is the current tenant's. `scope` supplies the right value.
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - The guard doesn't see queries that you send through SQLx directly.
-- The registry has no update function. Change a tenant's `data` or domains with a query in `central`.
 - One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
 - A deleted tenant's files and cache values stay. Remove them in a `TenantDeleted` listener.
 
@@ -459,12 +501,12 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 
 | What is missing in the framework | Result |
 | --- | --- |
-| A hook around every job, or at dispatch. | A job carries its tenant ID and calls `run`. |
-| A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. | You call `key` and `path` yourself. |
+| A hook around every job, or at dispatch. A context value that belongs to one task, not to the whole request. | A job carries its tenant ID and names the `in_tenant` middleware. |
+| A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. A way for a package to wrap a built-in cache store: `CacheManager` gives out a `Repository`, which hides the store. | You call `key` and `path` yourself. `throttle` does it for a route's rate limit. |
 | A hook that names the channels of a broadcast. | You put the tenant in each channel name, and check it with `is`. |
 | Configuration that can change for each request. The configuration is one value for the application. | No configuration for each tenant. Read a tenant's values with `tenant().await?.get("key")`, and pass them on. |
 | A URL root outside a request other than `APP_URL`. | You call `Tenant::url` in jobs and commands. |
-| A session store that deletes a user's other sessions for one tenant only. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
+| A session store that deletes a user's other sessions for one tenant only. A package can add a session driver, but it can't wrap the built-in `database` driver. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
 | Migrations that roll back. | No `tenants:rollback`. |
 | A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |

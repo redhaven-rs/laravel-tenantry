@@ -1,11 +1,12 @@
 mod common;
 
 use laravel::http::Request;
+use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
     Resolver, Tenant, TenantryServiceProvider, by, id, require_central, require_tenant, tenant,
-    tenants,
+    tenants, throttle,
 };
 use serde_json::json;
 
@@ -38,6 +39,9 @@ fn web(route: &mut Router) {
     route.middleware(require_tenant).group(|route| {
         route.get("/tenant-only", whoami);
     });
+    route
+        .get("/limited", whoami)
+        .middleware(throttle("pages", Throttle::per_minute(1)));
     route.middleware(require_central).group(|route| {
         route.get("/central-only", whoami);
     });
@@ -106,6 +110,18 @@ async fn a_domain_names_its_tenant(app: Application) {
         .await
         .assert_ok()
         .assert_see("Acme");
+}
+
+#[laravel::test(app = by_domain)]
+async fn a_throttle_counts_each_tenant_apart(app: Application) {
+    let acme = "http://acme.example.com/limited";
+
+    app.get(acme).await.assert_ok();
+    app.get(acme).await.assert_status(429);
+    app.get("http://seven.example.com/limited")
+        .await
+        .assert_ok();
+    app.get("http://app.test/limited").await.assert_ok();
 }
 
 #[laravel::test(app = by_domain)]

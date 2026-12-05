@@ -5,8 +5,8 @@ use laravel::config::database::ConnectionConfig;
 use laravel::event;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, Tenant, TenantCreated, TenantDeleted, TenantryServiceProvider, central, run, tenant,
-    tenants,
+    Error, Tenant, TenantCreated, TenantDeleted, TenantUpdated, TenantryServiceProvider, central,
+    run, tenant, tenants,
 };
 use serde_json::json;
 
@@ -105,6 +105,106 @@ async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
 
     // The domain is free again.
     tenants::create("acme").domain("acme.test").await?;
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel::Result<()> {
+    tenants::create("globex").domain("globex.test").await?;
+    tenants::create("acme")
+        .domain("acme.test")
+        .data(json!({ "plan": "free" }))
+        .await?;
+    let events = event::fake();
+
+    let acme = tenants::update("acme", |data| data["seats"] = json!(5)).await?;
+    assert_eq!(acme.get::<String>("plan").as_deref(), Some("free"));
+    assert_eq!(acme.get::<u32>("seats"), Some(5));
+    events.assert_dispatched_where::<TenantUpdated>(|event| event.tenant == acme);
+
+    let acme = tenants::add_domain("acme", "Shop.Acme.test").await?;
+    assert_eq!(acme.domains, ["acme.test", "shop.acme.test"]);
+    assert_eq!(tenants::for_domain("shop.acme.test").await?, Some(acme));
+    assert_stopped!(
+        Error::DomainTaken { .. },
+        [
+            tenants::add_domain("acme", "globex.test"),
+            tenants::add_domain("acme", "ACME.test"),
+        ]
+    );
+
+    // A central domain serves the application itself.
+    assert_stopped!(
+        Error::CentralDomain { .. },
+        [
+            async { tenants::add_domain("acme", "LOCALHOST").await.map(drop) },
+            async {
+                tenants::create("initech")
+                    .domain("localhost")
+                    .await
+                    .map(drop)
+            },
+        ]
+    );
+    assert_eq!(tenants::find("initech").await?, None);
+
+    // A tenant removes only its own domains.
+    assert_stopped!(
+        Error::UnknownDomain { .. },
+        [tenants::remove_domain("acme", "globex.test")]
+    );
+    assert_eq!(
+        tenants::for_domain("globex.test").await?.unwrap().id,
+        "globex"
+    );
+    let acme = tenants::remove_domain("acme", "ACME.test").await?;
+    assert_eq!(acme.domains, ["shop.acme.test"]);
+    assert_eq!(tenants::for_domain("acme.test").await?, None);
+    assert_eq!(tenants::find("acme").await?, Some(acme));
+
+    assert_stopped!(
+        Error::UnknownTenant { .. },
+        [
+            tenants::update("initech", |_| {}),
+            tenants::add_domain("initech", "initech.test"),
+            tenants::remove_domain("initech", "initech.test"),
+        ]
+    );
+    Ok(())
+}
+
+fn with_small_pools() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    common::configure()
+        .with_env("TENANT_DATABASE_MAX_CONNECTIONS", "2")
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_small_pools)]
+async fn a_setting_limits_the_connections_of_a_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme").await?;
+    run("acme", notes).await?;
+
+    let manager = laravel::db::manager();
+    assert_eq!(manager.configuration("tenant_acme")?.max_connections, 2);
+    assert_ne!(manager.configuration("app")?.max_connections, 2);
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn work_as_an_unknown_tenant_leaves_no_connection(_app: Application) -> laravel::Result<()> {
+    tenants::create("acme").await?;
+    let registered = |name| laravel::db::manager().connection(name).is_ok();
+
+    assert_eq!(run("acme", notes).await?, 0);
+    assert!(run("ghost", notes).await.is_err());
+
+    assert!(registered("tenant_acme"));
+    assert!(!registered("tenant_ghost"));
     Ok(())
 }
 
