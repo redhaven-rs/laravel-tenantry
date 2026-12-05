@@ -24,6 +24,7 @@ pub mod impersonation;
 mod registry;
 mod tenant;
 
+use std::num::NonZeroU32;
 use std::panic::Location;
 use std::sync::Arc;
 
@@ -205,14 +206,15 @@ impl ServiceProvider for TenantryServiceProvider {
         if let Some(domains) = env.get::<String>("CENTRAL_DOMAINS") {
             let domains = domains
                 .split(',')
-                .map(|domain| domain.trim().to_ascii_lowercase());
+                .map(|domain| identify::canonical(domain.trim()));
             tenancy.central_domains = Some(domains.filter(|domain| !domain.is_empty()).collect());
         }
         if let Some(database) = &mut tenancy.database {
             if let Some(prefix) = env.get("TENANT_DATABASE_PREFIX") {
                 database.prefix = prefix;
             }
-            database.max_connections = env.get("TENANT_DATABASE_MAX_CONNECTIONS");
+            let max_connections = env.get::<NonZeroU32>("TENANT_DATABASE_MAX_CONNECTIONS");
+            database.max_connections = max_connections.map(NonZeroU32::get);
             keep_central(config);
         }
         config.set(tenancy);
@@ -318,6 +320,11 @@ pub enum Error {
     #[error("the tenant `{id}` already exists")]
     #[status(409)]
     TenantExists { id: String },
+    /// [`tenants::create`] or [`tenants::add_domain`] got text that can't be the host of a
+    /// request, such as a domain with a port or a space.
+    #[error("the domain `{domain}` isn't a host name: letters, digits, `-`, `_`, and `.`")]
+    #[status(422)]
+    InvalidDomain { domain: String },
     /// [`tenants::create`] or [`tenants::add_domain`] got a central domain, which serves the
     /// application itself.
     #[error("the domain `{domain}` is a central domain, so it can't serve a tenant")]

@@ -2,11 +2,13 @@ mod common;
 
 use common::{Project, User, assert_stopped, names, seed};
 use laravel::event::Event;
+use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantEntered, TenantLeft, central, channel, id, in_tenant, is, key, path, run, scope,
+    Error, TenantEntered, TenantLeft, TenantryServiceProvider, central, channel, id, in_tenant, is,
+    key, path, run, scope, tenants,
 };
 
 /// The names of the current tenant's projects.
@@ -220,13 +222,28 @@ fn hear(event: &str, of: &str) {
         .push(format!("{event} {of} as {tenant}"));
 }
 
+/// What the listeners heard about the tenants `of`. The tests of this file share the listeners,
+/// so each test has tenants of its own.
+fn heard(of: &[&str]) -> Vec<String> {
+    let about = |line: &&String| of.contains(&line.split(' ').nth(1).unwrap());
+    HEARD
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(about)
+        .cloned()
+        .collect()
+}
+
+fn listening(app: ApplicationBuilder) -> ApplicationBuilder {
+    app.with_events(|events, _| {
+        events.listen(async |event: Event<TenantEntered>| hear("entered", &event.id));
+        events.listen(async |event: Event<TenantLeft>| hear("left", &event.id));
+    })
+}
+
 fn with_listeners() -> Application {
-    common::configure()
-        .with_events(|events, _| {
-            events.listen(async |event: Event<TenantEntered>| hear("entered", &event.id));
-            events.listen(async |event: Event<TenantLeft>| hear("left", &event.id));
-        })
-        .create()
+    listening(common::configure()).create()
 }
 
 #[laravel::test(app = with_listeners)]
@@ -235,7 +252,7 @@ async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
     central(|| async {}).await;
 
     assert_eq!(
-        *HEARD.lock().unwrap(),
+        heard(&["acme", "7"]),
         [
             "entered acme as acme",
             "entered 7 as 7",
@@ -244,6 +261,73 @@ async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
             "left acme as acme",
         ]
     );
+}
+
+#[laravel::test(app = with_listeners)]
+async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application) {
+    run("twice", || {
+        run("twice", || central(|| run("twice", || async {})))
+    })
+    .await;
+
+    assert_eq!(
+        heard(&["twice"]),
+        [
+            "entered twice as twice",
+            "entered twice as twice",
+            "left twice as twice",
+            "left twice as twice",
+        ]
+    );
+}
+
+#[laravel::test(app = with_listeners)]
+async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application) {
+    {
+        let mut dropped = std::pin::pin!(run("dropped", std::future::pending::<()>));
+        std::future::poll_fn(|context| {
+            let _ = dropped.as_mut().poll(context);
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    let panicked = laravel::task::spawn(run("panicked", || async { panic!("the work fails") }));
+    assert!(panicked.await.is_err());
+
+    // The listeners of the work that didn't end run in a task of their own.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    for tenant in ["dropped", "panicked"] {
+        assert_eq!(
+            heard(&[tenant]),
+            [
+                format!("entered {tenant} as {tenant}"),
+                format!("left {tenant} as {tenant}")
+            ]
+        );
+    }
+}
+
+fn with_listeners_and_databases() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    listening(common::configure())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_listeners_and_databases)]
+async fn the_migrations_of_a_tenant_run_as_the_tenant(_app: Application) -> laravel::Result<()> {
+    tenants::create("built").await?;
+
+    assert_eq!(
+        heard(&["built"]),
+        ["entered built as built", "left built as built"]
+    );
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
