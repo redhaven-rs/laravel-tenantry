@@ -54,7 +54,7 @@ fn api(route: &mut Router) {
 /// An application that identifies tenants with `provider`, and has the tenants `acme` and `7`.
 fn app(provider: TenantryServiceProvider) -> Application {
     common::configure()
-        .with_env("CENTRAL_DOMAINS", "app.test, Admin.App.test")
+        .with_env("CENTRAL_DOMAINS", "app.test:8000, Admin.App.test.")
         .with_providers(|providers| {
             providers.add(provider);
         })
@@ -94,6 +94,9 @@ async fn a_domain_names_its_tenant(app: Application) {
         .await
         .assert_see("acme");
     whoami("http://app.test./whoami")
+        .await
+        .assert_see("central");
+    whoami("http://app.test.../whoami")
         .await
         .assert_see("central");
     whoami("http://seven.example.com/api/whoami")
@@ -143,6 +146,17 @@ async fn routes_can_need_a_tenant_or_the_central_application(app: Application) {
     app.get("http://acme.example.com/central-only")
         .await
         .assert_not_found();
+}
+
+#[test]
+#[should_panic(expected = "CENTRAL_DOMAINS")]
+fn a_central_domain_is_a_host() {
+    common::configure()
+        .with_env("CENTRAL_DOMAINS", "app.test, ad min.app.test")
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().identify(by::domain()));
+        })
+        .create();
 }
 
 fn by_subdomain() -> Application {

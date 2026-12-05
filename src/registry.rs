@@ -468,12 +468,14 @@ pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Te
 /// Returns an error when the tenant doesn't exist, when the domain doesn't serve the tenant, or
 /// when the query fails.
 pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
-    let domain = identify::canonical(domain.as_ref());
+    let written = domain.as_ref();
+    let domain = identify::canonical(written);
     known(id.to_owned()).await?;
     let removed = central(|| {
+        // A row from before Tenantry checked each domain holds the text as it was written.
         db::table("domains")
             .filter(col("tenant_id").eq(id))
-            .filter(col("domain").eq(&domain))
+            .filter(col("domain").is_in([domain.as_str(), written]))
             .delete()
     })
     .await?;
@@ -488,10 +490,13 @@ pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result
 /// be text that the host of a request can be. A central domain can't serve a tenant, because
 /// identification gives it to the application itself.
 fn served(domain: &str) -> Result<String, Error> {
-    let names_a_host =
-        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
-    let domain = identify::canonical(domain);
-    if domain.is_empty() || !domain.bytes().all(names_a_host) {
+    let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    let names_a_label =
+        |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(in_a_label);
+    // One dot can end a full name.
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    let domain = domain.to_ascii_lowercase();
+    if domain.len() > 253 || !domain.split('.').all(names_a_label) {
         return Err(Error::InvalidDomain { domain });
     }
     if identify::central_domains().contains(&domain) {

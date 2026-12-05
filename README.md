@@ -80,6 +80,7 @@ The host resolvers match a domain. The others read a tenant ID.
 - A request that names a tenant that doesn't exist gets a 404.
 - A request that names no tenant runs in `central`.
 - The central domains serve the application itself. They are the host of `APP_URL`, or the hosts in `CENTRAL_DOMAINS`, with commas between them.
+- An entry of `CENTRAL_DOMAINS` can have a port, as `localhost:8000` has. Tenantry reads the host only. An entry that isn't a host stops the boot.
 
 Put `require_tenant` on the routes of the tenants, and `require_central` on the routes of the application itself. Each one answers the other kind of request with a 404.
 
@@ -161,7 +162,9 @@ pub async fn add_the_first_user(event: Event<TenantCreated>) -> laravel::Result<
 Things to know:
 
 - A central domain can't serve a tenant, so `create` and `add_domain` refuse it.
-- A domain is a host name: letters, digits, `-`, `_`, and `.`. `create` and `add_domain` refuse a port or a space. They store the domain in lower case, without the dot that can end a full name.
+- A domain is a host name: labels of letters, digits, `-`, and `_`, with a `.` between them. A label has 1 to 63 characters, and a domain has 253 at most.
+- `create` and `add_domain` refuse any other text, such as a port, a space, or an empty label. They store the domain in lower case, without the one dot that can end a full name.
+- An earlier version stored a domain as it was written. A row with upper case or a dot at its end serves no request. Remove it with `remove_domain`, which also takes the text as the row holds it, and add the domain again.
 - `remove_domain` returns an error when the domain doesn't serve the tenant.
 - `remove_domain` can remove a tenant's last domain, because a header or a path can still identify the tenant.
 - When a listener fails, the function returns the listener's error. The change stays.
@@ -173,6 +176,8 @@ Things to know:
 - A `run` inside work that already runs as the same tenant dispatches no event.
 - Work can end before its end: it panics, or the client closes the request. `TenantLeft` is still dispatched then, and its listeners run in a task of their own.
 - A tenant's migrations run as the tenant, so `tenants::create`, `migrate`, and `tenants:migrate` dispatch both events. A `TenantEntered` listener can then run before the tenant's tables exist.
+- A listener can call `migrate` or `tenants::create`. A migration can't: one tenant's migrations run at a time, so that call never returns.
+- When a server shutdown cuts off a request, the `TenantLeft` listeners can run after the database pools close. So don't keep work that must happen in a `TenantLeft` listener.
 
 ### Maintenance
 
@@ -516,5 +521,7 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A session store that deletes a user's other sessions for one tenant only. A package can add a session driver, but it can't wrap the built-in `database` driver. | With one shared `sessions` table and the same user ID in two tenants, a password change in one tenant logs out the other. Sessions in the tenant's database are safe. |
 | Migrations that roll back. | No `tenants:rollback`. |
 | A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
+| A task that a shutdown waits for. `laravel::task::spawn` gives none, and the pools close first. | A `TenantLeft` listener of a request that a shutdown cuts off can fail, or not finish. |
+| A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |

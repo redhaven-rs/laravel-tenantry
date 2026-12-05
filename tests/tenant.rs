@@ -330,6 +330,30 @@ async fn the_migrations_of_a_tenant_run_as_the_tenant(_app: Application) -> lara
     Ok(())
 }
 
+fn with_a_listener_that_migrates() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |event: Event<TenantEntered>| {
+                laravel_tenantry::migrate(&event.id).await.map(drop)
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_a_listener_that_migrates)]
+async fn a_listener_can_migrate_the_tenant_that_work_enters(_app: Application) {
+    let created = async { tenants::create("relisten").await };
+    let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
+
+    let relisten = created.expect("the migrations wait for themselves");
+    assert_eq!(relisten.unwrap().id, "relisten");
+}
+
 #[laravel::test(app = common::create)]
 async fn migrate_needs_a_tenant_database(_app: Application) -> laravel::Result<()> {
     assert_stopped!(Error::NoTenantDatabase, [laravel_tenantry::migrate(1)]);

@@ -203,11 +203,8 @@ impl TenantryServiceProvider {
 impl ServiceProvider for TenantryServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let mut tenancy = self.tenancy.clone();
-        if let Some(domains) = env.get::<String>("CENTRAL_DOMAINS") {
-            let domains = domains
-                .split(',')
-                .map(|domain| identify::canonical(domain.trim()));
-            tenancy.central_domains = Some(domains.filter(|domain| !domain.is_empty()).collect());
+        if let Some(domains) = env.get::<identify::CentralDomains>("CENTRAL_DOMAINS") {
+            tenancy.central_domains = Some(domains.0);
         }
         if let Some(database) = &mut tenancy.database {
             if let Some(prefix) = env.get("TENANT_DATABASE_PREFIX") {
@@ -322,7 +319,10 @@ pub enum Error {
     TenantExists { id: String },
     /// [`tenants::create`] or [`tenants::add_domain`] got text that can't be the host of a
     /// request, such as a domain with a port or a space.
-    #[error("the domain `{domain}` isn't a host name: letters, digits, `-`, `_`, and `.`")]
+    #[error(
+        "the domain `{domain}` isn't a host name: labels of 1 to 63 letters, digits, `-`, or `_`, \
+         with a `.` between them, and 253 characters at most"
+    )]
     #[status(422)]
     InvalidDomain { domain: String },
     /// [`tenants::create`] or [`tenants::add_domain`] got a central domain, which serves the

@@ -169,7 +169,6 @@ pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
 /// Creates the database of tenant `id` when its server doesn't have it, and runs the pending
 /// tenant migrations on it.
 pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<usize> {
-    let _one_at_a_time = PREPARING.lock().await;
     let name = register(id, tenant).await?;
     let config = laravel::config();
     let migrations = config
@@ -193,11 +192,18 @@ pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result
     };
     let ran = async {
         if let Some(connection) = &committing {
+            let _one_at_a_time = PREPARING.lock().await;
             create(connection).await?;
         }
-        // A migration runs as its tenant, so its code can read the tenant's ID.
+        // A migration runs as its tenant, so its code can read the tenant's ID. The migrations
+        // take the lock after the work enters the tenant, so a `TenantEntered` listener can
+        // prepare a database too.
         let tenant = tenant.cloned().map(Arc::new);
-        tenant::run_as(id.clone(), tenant, || migrator.migrate(|_| {})).await
+        tenant::run_as(id.clone(), tenant, || async {
+            let _one_at_a_time = PREPARING.lock().await;
+            migrator.migrate(|_| {}).await
+        })
+        .await
     }
     .await;
     if let Some(connection) = committing {
