@@ -39,15 +39,18 @@ pub use self::database::migrate;
 use self::guard::Guard;
 pub use self::guard::TenantTable;
 use self::identify::{By, Stored};
-pub use self::identify::{Resolver, by, require_central, require_tenant};
-pub use self::registry::{Tenant, TenantCreated, TenantDeleted, tenant};
-pub use self::tenant::{central, channel, id, is, key, path, run, scope, spawn};
+pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
+pub use self::registry::{
+    Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantLeft, TenantUpdated, tenant,
+};
+pub use self::tenant::{central, channel, id, in_tenant, is, key, path, run, scope, spawn};
 
 /// The tenants that the application knows. They live in the `tenants` and `domains` tables of
 /// the application's own database, which Tenantry's migration creates.
 pub mod tenants {
     pub use crate::registry::{
-        Create, all, create, delete, down, find, find_or_fail, for_domain, up,
+        Create, add_domain, all, create, delete, down, find, find_or_fail, for_domain,
+        remove_domain, up, update,
     };
 }
 
@@ -150,8 +153,10 @@ impl TenantryServiceProvider {
     /// ```
     ///
     /// A tenant uses the application's own connection, with the database `tenant_` and its ID,
-    /// such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. The application's
-    /// connection must be a URL, as `DATABASE_URL` is. For another connection, call
+    /// such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. One process opens as
+    /// many connections to a tenant's database as to the application's own, unless
+    /// `TENANT_DATABASE_MAX_CONNECTIONS` gives another number. The application's connection must
+    /// be a URL, as `DATABASE_URL` is. For another connection, call
     /// [`tenant_connection`](Self::tenant_connection).
     ///
     /// [`tenants::create`] creates and migrates the database of a new tenant.
@@ -161,6 +166,7 @@ impl TenantryServiceProvider {
             migrations,
             connection: self.connection.take(),
             prefix: "tenant_".to_owned(),
+            max_connections: None,
         });
         self
     }
@@ -206,6 +212,7 @@ impl ServiceProvider for TenantryServiceProvider {
             if let Some(prefix) = env.get("TENANT_DATABASE_PREFIX") {
                 database.prefix = prefix;
             }
+            database.max_connections = env.get("TENANT_DATABASE_MAX_CONNECTIONS");
             keep_central(config);
         }
         config.set(tenancy);
@@ -311,7 +318,16 @@ pub enum Error {
     #[error("the tenant `{id}` already exists")]
     #[status(409)]
     TenantExists { id: String },
-    /// [`tenants::create`] got a domain that serves a tenant.
+    /// [`tenants::create`] or [`tenants::add_domain`] got a central domain, which serves the
+    /// application itself.
+    #[error("the domain `{domain}` is a central domain, so it can't serve a tenant")]
+    #[status(409)]
+    CentralDomain { domain: String },
+    /// [`tenants::remove_domain`] got a domain that doesn't serve the tenant.
+    #[error("the domain `{domain}` doesn't serve the tenant")]
+    #[status(404)]
+    UnknownDomain { domain: String },
+    /// [`tenants::create`] or [`tenants::add_domain`] got a domain that serves a tenant.
     #[error("the domain `{domain}` already serves a tenant")]
     #[status(409)]
     DomainTaken { domain: String },

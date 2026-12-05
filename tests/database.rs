@@ -4,7 +4,7 @@ use common::{Note, with_databases as create};
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantryServiceProvider, central, migrate, run};
+use laravel_tenantry::{TenantryServiceProvider, central, migrate, run, tenants};
 
 async fn bodies() -> laravel::Result<Vec<String>> {
     Note::query().order_by(Note::id).pluck(Note::body).await
@@ -54,6 +54,10 @@ async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> lar
 async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel::Result<()> {
     let connection =
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
+
+    for id in ["acme", "42", "007"] {
+        tenants::create(id).await?;
+    }
 
     assert_eq!(connection().await?, "app");
     run("acme", || async {

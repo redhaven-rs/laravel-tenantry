@@ -26,6 +26,9 @@ pub(crate) struct Database {
     pub(crate) connection: Option<Resolver>,
     /// A tenant's database is this prefix, then the tenant's ID.
     pub(crate) prefix: String,
+    /// `TENANT_DATABASE_MAX_CONNECTIONS`: the most connections that one tenant's database gets
+    /// from one process. Without it, a tenant gets as many as the application's own database.
+    pub(crate) max_connections: Option<u32>,
 }
 
 /// An unused connection to a tenant's database closes after this time, so that an application
@@ -72,7 +75,12 @@ pub(crate) async fn register(id: &Id, tenant: Option<&Tenant>) -> laravel::Resul
         (Some(resolve), None) => resolve(&registry::known(id.to_string()).await?),
         (None, _) => {
             let central = manager.configuration(&config.database.default)?;
-            retarget(&central, &format!("{}{id}", database.prefix))?.idle_timeout(IDLE)
+            let mut connection =
+                retarget(&central, &format!("{}{id}", database.prefix))?.idle_timeout(IDLE);
+            if let Some(max_connections) = database.max_connections {
+                connection.max_connections = max_connections;
+            }
+            connection
         }
     };
     manager.add_connection(name.clone(), connection);

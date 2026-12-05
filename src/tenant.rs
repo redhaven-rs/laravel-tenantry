@@ -4,9 +4,12 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use laravel::context::Context;
 use laravel::db::{self, Condition, IntoExpr};
+use laravel::event;
+use laravel::queue::{Next, middleware};
 
-use crate::registry::Tenant;
+use crate::registry::{self, Tenant, TenantEntered, TenantLeft};
 use crate::{Error, database};
 
 tokio::task_local! {
@@ -96,7 +99,7 @@ where
     run_as(id, None, work).await
 }
 
-pub(crate) async fn run_as<T, F, W>(id: Id, tenant: Option<Arc<Tenant>>, work: F) -> T
+pub(crate) async fn run_as<T, F, W>(id: Id, mut tenant: Option<Arc<Tenant>>, work: F) -> T
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
@@ -104,14 +107,44 @@ where
     let connection = database::connection(&id);
     if let Some(connection) = &connection
         && !database::is_registered(connection)
-        && let Err(error) = Box::pin(database::register(&id, tenant.as_deref())).await
     {
-        // The work still runs on the tenant's connection. Without a registration, each of its
-        // queries fails, and none reaches another database.
-        laravel::report(error);
+        // Only a tenant in the `tenants` table gets a connection, so an ID that names no tenant
+        // leaves nothing behind.
+        let registered = async {
+            if tenant.is_none() {
+                tenant = Some(Arc::new(registry::known(id.to_string()).await?));
+            }
+            database::register(&id, tenant.as_deref()).await
+        };
+        if let Err(error) = Box::pin(registered).await {
+            // The work still runs on the tenant's connection. Without a registration, each of
+            // its queries fails, and none reaches another database.
+            laravel::report(error);
+        }
     }
 
-    enter(Scope::Tenant(id, tenant), connection, work).await
+    let entered = id.to_string();
+    enter(Scope::Tenant(id, tenant), connection, || async move {
+        announce(TenantEntered {
+            id: entered.clone(),
+        })
+        .await;
+        let output = work().await;
+        announce(TenantLeft { id: entered }).await;
+        output
+    })
+    .await
+}
+
+/// Dispatches `event`. A listener that fails is reported, and the tenant's work goes on. Work
+/// outside the application, such as a task from `tokio::spawn`, has no listeners.
+async fn announce<E: Send + Sync + 'static>(event: E) {
+    if Context::current().is_none() {
+        return;
+    }
+    if let Err(error) = Box::pin(event::dispatch(event)).await {
+        laravel::report(error);
+    }
 }
 
 /// Runs `work` as no tenant, for work that spans tenants, such as a report across all of them.
@@ -157,6 +190,38 @@ where
         Some(scope) => laravel::task::spawn(SCOPE.scope(scope, work)),
         None => laravel::task::spawn(work),
     }
+}
+
+/// Job middleware that runs a job as the tenant with the ID `tenant`. A worker runs each job with
+/// no tenant, so the job carries the ID of its tenant and names this middleware:
+///
+/// ```no_run
+/// use laravel::queue::{IntoMiddleware, Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendInvoice {
+///     pub tenant_id: String,
+///     pub invoice_id: i64,
+/// }
+///
+/// #[job]
+/// impl SendInvoice {
+///     fn middleware(&self) -> impl IntoMiddleware {
+///         laravel_tenantry::in_tenant(self.tenant_id.clone())
+///     }
+///
+///     async fn handle(self) -> laravel::Result<()> {
+///         // This code runs as the tenant...
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// Dispatch the job with `tenant_id: laravel_tenantry::id()?`. A model in a field of the job is
+/// read before the middleware runs, so carry the ID of a tenant's model, not the model.
+#[middleware]
+pub async fn in_tenant(next: Next, tenant: String) -> laravel::Result<()> {
+    run_as(Id::new(&tenant)?, None, || next.run()).await
 }
 
 /// Returns `name` as a key of the current tenant, such as `tenant:acme:settings`, for a store
