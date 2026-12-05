@@ -207,17 +207,18 @@ impl Resolver for By {
 /// What `host` gives: nothing when it is a central domain, its first label when it is one level
 /// below a central domain and `subdomains` is set, and all of it when `domains` is set.
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {
-    let host = host.to_ascii_lowercase();
+    let host = canonical(host);
     let central = central_domains();
     if central.contains(&host) {
         return Ok(None);
     }
 
+    // One central domain can be below another, so the host is tried against each of them.
     let below = |central: &String| host.strip_suffix(central.as_str())?.strip_suffix('.');
     let label = central
         .iter()
-        .find_map(below)
-        .filter(|label| !label.contains('.'));
+        .filter_map(below)
+        .find(|label| !label.contains('.'));
     match label {
         Some(label) if subdomains => Ok(Some(Named::Domain(label.to_owned()))),
         _ if domains => Ok(Some(Named::Domain(host))),
@@ -226,18 +227,26 @@ fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>,
 }
 
 /// The host of `url`, without its port.
-/// The domains that serve the application itself, in lower case: `CENTRAL_DOMAINS`, or the host
-/// of `APP_URL`.
+/// The domains that serve the application itself, each as [`canonical`] gives it:
+/// `CENTRAL_DOMAINS`, or the host of `APP_URL`.
 pub(crate) fn central_domains() -> Vec<String> {
     let config = laravel::config();
     let tenancy = config.get::<Tenancy>();
     match tenancy.and_then(|tenancy| tenancy.central_domains.clone()) {
         Some(domains) => domains,
-        None => {
-            let app_host = host_of(&config.app.url).map(str::to_ascii_lowercase);
-            app_host.into_iter().collect()
-        }
+        None => host_of(&config.app.url)
+            .map(canonical)
+            .into_iter()
+            .collect(),
     }
+}
+
+/// `host` as the `domains` table and the central domains hold a domain: in lower case, and
+/// without the dot that can end a full name. So `Acme.Example.com.` is `acme.example.com`.
+pub(crate) fn canonical(host: &str) -> String {
+    let host = host.strip_suffix('.').unwrap_or(host);
+
+    host.to_ascii_lowercase()
 }
 
 fn host_of(url: &str) -> Option<&str> {

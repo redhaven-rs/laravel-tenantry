@@ -93,6 +93,9 @@ pub struct TenantUpdated {
 
 /// Work started to [run](crate::run) as the tenant with this ID. A listener runs as the tenant,
 /// before the work. A listener that fails is reported, and the work still runs.
+///
+/// A `run` inside work that already runs as the same tenant dispatches no event. A tenant's
+/// migrations run as the tenant, so a listener can run before the tenant's tables exist.
 #[derive(Event)]
 #[event(at_dispatch)]
 pub struct TenantEntered {
@@ -100,8 +103,8 @@ pub struct TenantEntered {
 }
 
 /// Work that [ran](crate::run) as the tenant with this ID ended. A listener still runs as the
-/// tenant. Work that is dropped before it ends, such as a request that the client closes,
-/// dispatches no event.
+/// tenant. When the work panics or is dropped, such as a request that the client closes, the
+/// listeners run in a task of their own.
 #[derive(Event)]
 #[event(at_dispatch)]
 pub struct TenantLeft {
@@ -182,7 +185,7 @@ pub async fn find_or_fail(id: &str) -> laravel::Result<Tenant> {
 pub async fn for_domain(domain: &str) -> laravel::Result<Option<Tenant>> {
     let served = db::table("domains")
         .select(["tenant_id"])
-        .filter(col("domain").eq(domain.to_lowercase()));
+        .filter(col("domain").eq(identify::canonical(domain)));
 
     Ok(load(Some(col("tenants.id").is_in(served))).await?.pop())
 }
@@ -248,8 +251,8 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 /// ```
 ///
 /// Awaiting it dispatches [`TenantCreated`]. It returns an error when the ID can't be a tenant
-/// ID, when the tenant or one of its domains exists, when a domain is a central domain, or when
-/// the database can't be built. A tenant whose database can't be built isn't kept.
+/// ID, when the tenant or one of its domains exists, when a domain is a central domain or isn't
+/// a host name, or when the database can't be built. A tenant whose database can't be built isn't kept.
 ///
 /// It also returns the error of a listener that fails. The tenant is kept then, because its
 /// database exists.
@@ -272,7 +275,7 @@ pub struct Create {
 impl Create {
     /// Adds a domain that serves the tenant.
     pub fn domain(mut self, domain: impl AsRef<str>) -> Self {
-        self.domains.push(domain.as_ref().to_lowercase());
+        self.domains.push(domain.as_ref().to_owned());
         self
     }
 
@@ -284,13 +287,11 @@ impl Create {
 
     async fn run(self) -> laravel::Result<Tenant> {
         let id = Id::new(&self.id)?;
-        self.domains
-            .iter()
-            .try_for_each(|domain| serves_a_tenant(domain))?;
+        let domains = self.domains.iter().map(|domain| served(domain));
         let tenant = Tenant {
             id: self.id,
             data: self.data,
-            domains: self.domains,
+            domains: domains.collect::<Result<_, _>>()?,
             down: false,
         };
 
@@ -441,10 +442,9 @@ pub async fn update(id: &str, change: impl FnOnce(&mut Value) + Send) -> laravel
 /// # Errors
 ///
 /// Returns an error when the tenant doesn't exist, when the domain already serves a tenant, when
-/// the domain is a central domain, or when the query fails.
+/// the domain is a central domain or isn't a host name, or when the query fails.
 pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
-    let domain = domain.as_ref().to_lowercase();
-    serves_a_tenant(&domain)?;
+    let domain = served(domain.as_ref())?;
     known(id.to_owned()).await?;
     central(|| async {
         let domains = || db::table("domains");
@@ -468,7 +468,7 @@ pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Te
 /// Returns an error when the tenant doesn't exist, when the domain doesn't serve the tenant, or
 /// when the query fails.
 pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
-    let domain = domain.as_ref().to_lowercase();
+    let domain = identify::canonical(domain.as_ref());
     known(id.to_owned()).await?;
     let removed = central(|| {
         db::table("domains")
@@ -484,19 +484,21 @@ pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result
     updated(id).await
 }
 
-/// Checks that `domain`, in lower case, can serve a tenant. A central domain can't, because
+/// Returns `domain` as the `domains` table holds a domain that serves a tenant. The domain must
+/// be text that the host of a request can be. A central domain can't serve a tenant, because
 /// identification gives it to the application itself.
-fn serves_a_tenant(domain: &str) -> Result<(), Error> {
-    if identify::central_domains()
-        .iter()
-        .any(|central| central == domain)
-    {
-        return Err(Error::CentralDomain {
-            domain: domain.to_owned(),
-        });
+fn served(domain: &str) -> Result<String, Error> {
+    let names_a_host =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
+    let domain = identify::canonical(domain);
+    if domain.is_empty() || !domain.bytes().all(names_a_host) {
+        return Err(Error::InvalidDomain { domain });
+    }
+    if identify::central_domains().contains(&domain) {
+        return Err(Error::CentralDomain { domain });
     }
 
-    Ok(())
+    Ok(domain)
 }
 
 /// Reads the tenant with the ID `id` after a change, and tells the application about it.

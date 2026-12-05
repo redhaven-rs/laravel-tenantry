@@ -161,11 +161,18 @@ pub async fn add_the_first_user(event: Event<TenantCreated>) -> laravel::Result<
 Things to know:
 
 - A central domain can't serve a tenant, so `create` and `add_domain` refuse it.
+- A domain is a host name: letters, digits, `-`, `_`, and `.`. `create` and `add_domain` refuse a port or a space. They store the domain in lower case, without the dot that can end a full name.
 - `remove_domain` returns an error when the domain doesn't serve the tenant.
 - `remove_domain` can remove a tenant's last domain, because a header or a path can still identify the tenant.
 - When a listener fails, the function returns the listener's error. The change stays.
 
-`run` dispatches `TenantEntered` before its work and `TenantLeft` after it. Each event has the tenant's `id`, and its listeners run as the tenant. Each request of a tenant dispatches both, so keep the listeners fast. A listener that fails is reported, and the work still runs. Work that is dropped before it ends, such as a request that the client closes, dispatches no `TenantLeft`.
+`run` dispatches `TenantEntered` before its work and `TenantLeft` after it. Each event has the tenant's `id`, and its listeners run as the tenant. Things to know:
+
+- Each request of a tenant dispatches both events, so keep the listeners fast.
+- A listener that fails is reported, and the work still runs.
+- A `run` inside work that already runs as the same tenant dispatches no event.
+- Work can end before its end: it panics, or the client closes the request. `TenantLeft` is still dispatched then, and its listeners run in a task of their own.
+- A tenant's migrations run as the tenant, so `tenants::create`, `migrate`, and `tenants:migrate` dispatch both events. A `TenantEntered` listener can then run before the tenant's tables exist.
 
 ### Maintenance
 
@@ -325,7 +332,7 @@ Things to know:
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
 - Only a tenant in the `tenants` table gets a connection. `run` with any other ID opens no connection, and each query of its work fails. `laravel_tenantry::migrate` is the exception: it builds the database of the ID that you give it.
-- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, and an unused connection closes after 60 seconds.
+- One process opens as many connections to a tenant's database as to the application's own. `TENANT_DATABASE_MAX_CONNECTIONS` gives another number, 1 or more. It doesn't change a connection from `tenant_connection`. An unused connection closes after 60 seconds.
 - A process keeps a tenant's connection until it ends. After you change what `tenant_connection` reads, restart each server. When one process deletes a tenant, the other processes keep the connection, and its queries fail.
 
 ## Commands

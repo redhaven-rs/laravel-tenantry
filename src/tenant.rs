@@ -123,17 +123,38 @@ where
         }
     }
 
-    let entered = id.to_string();
-    enter(Scope::Tenant(id, tenant), connection, || async move {
-        announce(TenantEntered {
-            id: entered.clone(),
-        })
-        .await;
+    // Work that already runs as this tenant enters no tenant, so it dispatches no event.
+    let scope = Scope::Tenant(id.clone(), tenant);
+    if current().is_ok_and(|current| current == id) {
+        return enter(scope, connection, work).await;
+    }
+
+    enter(scope, connection, || async move {
+        let mut leaving = Leaving(Some(id.to_string()));
+        announce(TenantEntered { id: id.to_string() }).await;
         let output = work().await;
-        announce(TenantLeft { id: entered }).await;
+        if let Some(id) = leaving.0.take() {
+            announce(TenantLeft { id }).await;
+        }
         output
     })
     .await
+}
+
+/// Dispatches [`TenantLeft`] for work that ends before its end: a panic, or a request that the
+/// client closes. Nothing can await in a drop, so the listeners run in a task of their own.
+struct Leaving(Option<String>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let in_the_application =
+            Context::current().is_some() && tokio::runtime::Handle::try_current().is_ok();
+        if let Some(id) = self.0.take()
+            && in_the_application
+        {
+            spawn(announce(TenantLeft { id }));
+        }
+    }
 }
 
 /// Dispatches `event`. A listener that fails is reported, and the tenant's work goes on. Work

@@ -89,6 +89,13 @@ async fn a_domain_names_its_tenant(app: Application) {
     whoami("http://ACME.example.com:8000/whoami")
         .await
         .assert_see("acme");
+    // A full name can end with a dot.
+    whoami("http://acme.example.com./whoami")
+        .await
+        .assert_see("acme");
+    whoami("http://app.test./whoami")
+        .await
+        .assert_see("central");
     whoami("http://seven.example.com/api/whoami")
         .await
         .assert_ok()
@@ -161,6 +168,11 @@ async fn a_subdomain_of_a_central_domain_names_its_tenant(app: Application) {
     app.get("http://acme.eu.app.test/whoami")
         .await
         .assert_not_found();
+    // `admin.app.test` is a central domain below the central domain `app.test`.
+    app.get("http://acme.admin.app.test/whoami")
+        .await
+        .assert_ok()
+        .assert_see("acme");
 }
 
 fn by_domain_or_subdomain() -> Application {

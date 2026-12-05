@@ -134,19 +134,33 @@ async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel
     );
 
     // A central domain serves the application itself.
-    assert_stopped!(
-        Error::CentralDomain { .. },
-        [
-            async { tenants::add_domain("acme", "LOCALHOST").await.map(drop) },
-            async {
-                tenants::create("initech")
-                    .domain("localhost")
-                    .await
-                    .map(drop)
-            },
-        ]
-    );
+    let add = async |domain: &str| tenants::add_domain("acme", domain).await.map(drop);
+    let create = async |domain: &str| tenants::create("initech").domain(domain).await.map(drop);
+    for domain in ["LOCALHOST", "localhost."] {
+        assert_stopped!(Error::CentralDomain { .. }, [add(domain), create(domain)]);
+    }
+    // A domain is text that the host of a request can be.
+    let not_hosts = [
+        "",
+        ".",
+        "acme.test:8000",
+        " acme.test",
+        "acme.test\t",
+        "a/b",
+    ];
+    for domain in not_hosts {
+        assert_stopped!(Error::InvalidDomain { .. }, [add(domain), create(domain)]);
+    }
     assert_eq!(tenants::find("initech").await?, None);
+
+    // The dot that can end a full name isn't a part of the domain.
+    let acme = tenants::add_domain("acme", "Full.Acme.test.").await?;
+    assert_eq!(
+        acme.domains,
+        ["acme.test", "shop.acme.test", "full.acme.test"]
+    );
+    assert_eq!(tenants::for_domain("FULL.acme.test.").await?, Some(acme));
+    tenants::remove_domain("acme", "full.acme.test.").await?;
 
     // A tenant removes only its own domains.
     assert_stopped!(
@@ -182,6 +196,18 @@ fn with_small_pools() -> Application {
         })
         .refresh_database()
         .create()
+}
+
+#[test]
+#[should_panic(expected = "TENANT_DATABASE_MAX_CONNECTIONS")]
+fn a_tenant_needs_a_connection() {
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    common::configure()
+        .with_env("TENANT_DATABASE_MAX_CONNECTIONS", "0")
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
 }
 
 #[laravel::test(app = with_small_pools)]

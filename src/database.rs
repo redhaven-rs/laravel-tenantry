@@ -12,7 +12,7 @@ use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
 use crate::registry::{self, Tenant};
-use crate::tenant::Id;
+use crate::tenant::{self, Id};
 use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
@@ -151,7 +151,8 @@ fn path_of(location: &str) -> Option<usize> {
 
 /// Runs the pending tenant migrations on the database of the tenant with the ID `tenant`, and
 /// returns how many migrations ran. Call it after you add a tenant migration.
-/// [`tenants::create`](crate::tenants::create) calls it for a new tenant.
+/// [`tenants::create`](crate::tenants::create) calls it for a new tenant. The migrations run as
+/// the tenant, so their code can read [`id`](crate::id).
 ///
 /// On PostgreSQL, MySQL, and MariaDB, it creates the database first when the server doesn't have
 /// it. SQLite creates its own file.
@@ -180,27 +181,28 @@ pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result
     let registered = manager.connection(&name)?;
 
     // SQLite creates its own file, and an in-memory database belongs to its connection.
-    if registered.driver() == Driver::Sqlite {
-        let migrator = Migrator {
-            connection: registered,
-            migrations,
-        };
-        return migrator.migrate(|_| {}).await;
-    }
-
     // In a test, the registered connection never commits, and each test would build the tables
-    // again. This connection commits, so the database is built once.
-    let connection = manager.connect(registered.configuration().clone())?;
+    // again. So any other database gets a connection that commits, and is built once.
+    let committing = match registered.driver() {
+        Driver::Sqlite => None,
+        _ => Some(manager.connect(registered.configuration().clone())?),
+    };
     let migrator = Migrator {
-        connection: connection.clone(),
+        connection: committing.clone().unwrap_or(registered),
         migrations,
     };
     let ran = async {
-        create(&connection).await?;
-        migrator.migrate(|_| {}).await
+        if let Some(connection) = &committing {
+            create(connection).await?;
+        }
+        // A migration runs as its tenant, so its code can read the tenant's ID.
+        let tenant = tenant.cloned().map(Arc::new);
+        tenant::run_as(id.clone(), tenant, || migrator.migrate(|_| {})).await
     }
     .await;
-    connection.close().await;
+    if let Some(connection) = committing {
+        connection.close().await;
+    }
 
     ran
 }
