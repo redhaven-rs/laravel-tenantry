@@ -45,7 +45,7 @@ async fn scope_filters_on_the_tenant(_app: Application) -> laravel::Result<()> {
 
 /// An application without a tenant table, so that only `scope` keeps tenants apart.
 fn unguarded() -> Application {
-    common::configure().create()
+    common::configure().refresh_database().create()
 }
 
 #[laravel::test(app = unguarded)]
@@ -95,8 +95,7 @@ async fn tenants_that_run_at_the_same_time_stay_apart(_app: Application) -> lara
 
 #[laravel::test(app = common::create)]
 async fn a_relationship_filters_on_the_tenant(_app: Application) -> laravel::Result<()> {
-    seed().await?;
-    let taylor = User::find_or_fail(1).await?;
+    let taylor = seed().await?;
     let projects = async || {
         let projects = taylor.projects().order_by(Project::id);
         projects.pluck(Project::name).await

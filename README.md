@@ -7,7 +7,7 @@ Tenantry finds the tenant of each request and runs the request as that tenant. A
 - **One database.** Tenant rows share tables and carry a `tenant_id`. A query on a tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 - **A database for each tenant.** Inside a tenant, the tenant's database is the default connection. Tenantry creates, migrates, and drops the databases.
 
-It needs `laravel-rust` 0.2. Its tests run on SQLite, and a test application runs it on PostgreSQL. The MySQL and MariaDB code has no test yet.
+It needs `laravel-rust` 0.2. Its tests run on PostgreSQL, MySQL, MariaDB, and SQLite.
 
 ## Installation
 
@@ -162,7 +162,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 - No other work sees the tenant before its tables exist. A request, a `delete`, or a `migrate` for it gets "the tenant doesn't exist" until then. Only `run` with the same ID, in the same process, reaches the database during the build.
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
-- On PostgreSQL, MySQL, and MariaDB, a lock in the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. SQLite has no such lock.
+- On PostgreSQL, MySQL, and MariaDB, a lock in the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. SQLite has no such lock, so there the second process can get a database error.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
 
@@ -315,6 +315,8 @@ impl Hooks for Project {
 
 The guard also passes an update or delete of one row by its `id`, because that is how a model saves and deletes itself. It doesn't check statements in `central`.
 
+MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
+
 Some framework features read a tenant table without a `tenant_id` condition, so the guard stops them: `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Take the ID instead, and read the model through `scope`:
 
 ```rust
@@ -335,7 +337,9 @@ TenantryServiceProvider::new().tenant_database(tenant_migrations())
 
 Inside a tenant, the default connection is the tenant's database, so `Note::query()` needs no condition. Inside `central`, it is the application's own database.
 
-A tenant uses the application's own connection, with the database `tenant_` and its ID, such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. The application's connection must be a URL, as `DATABASE_URL` is. With SQLite, a tenant gets the file `tenant_acme.sqlite` beside the application's file.
+A tenant uses the application's own connection, with the database `tenant_` and its ID, such as `tenant_acme`. `TENANT_DATABASE_PREFIX` replaces `tenant_`. The application's connection must be a URL, as `DATABASE_URL` is. With SQLite, a tenant gets the file `tenant_acme.sqlite` beside the application's file. `delete` drops the tables and keeps the file, because another process can hold a connection to it.
+
+The name of the database must fit the server: 63 bytes on PostgreSQL, and 64 characters on MySQL and MariaDB. So with the prefix `tenant_`, an ID has 56 characters at most on PostgreSQL. `create` returns an error for a longer name, and keeps no tenant.
 
 For a database on another server, or with its own credentials, give the connection yourself:
 
@@ -505,7 +509,11 @@ app.get("http://acme.test/api/projects")
     .assert_json_count(1);
 ```
 
-With a tenant database, `create` builds the database once, and it stays between test runs. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
+With a tenant database, each running test gets its own copy of a tenant's database, as it does of the application's database. The framework numbers its copies, such as `portal_2`, and the tenant's copy gets the same number: `tenant_acme_2`. A database that a `tenant_connection` URL names gets the number too. So tests run in parallel.
+
+`create` builds a copy once, and it stays between test runs. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. The number makes the name 2 or more characters longer, so keep the IDs in a test short. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
+
+On MariaDB 11.6.2 or later, turn off `innodb_snapshot_isolation` on the test server. With it on, which is the default, the framework's `refresh_database` stops some tests with "Record has changed since last read in table 'refreshed_database'". See the framework limits.
 
 `delete` does delete the tenant's directory in a test. Without a fake, that is the directory on the real disk, which your development tenants use too. So fake each disk in a test that deletes a tenant:
 
@@ -528,10 +536,23 @@ With one database, the framework's assertions read a tenant table without a tena
 central(|| app.assert_database_count("projects", 1)).await;
 ```
 
+### Tenantry's own tests
+
+`cargo test` runs Tenantry's tests on SQLite, in memory. `TENANTRY_TEST_DATABASE` names a database on a server instead:
+
+```sh
+TENANTRY_TEST_DATABASE=postgres://postgres:secret@127.0.0.1:5432/tenantry cargo test
+TENANTRY_TEST_DATABASE=mysql://root:secret@127.0.0.1:3306/tenantry cargo test
+TENANTRY_TEST_DATABASE=mariadb://root:secret@127.0.0.1:3307/tenantry cargo test
+```
+
+The account must be able to create databases. The tests create copies of `tenantry`, and databases with the prefix `tenant_`.
+
 ## Limits
 
 - The guard reads the SQL, not the bound values. It proves that a statement has a `tenant_id` condition, not that the value is the current tenant's. `scope` supplies the right value.
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
+- On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through SQLx directly.
 - One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
@@ -553,7 +574,9 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | Migrations that roll back. | No `tenants:rollback`. |
 | A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
 | Background work that a shutdown still admits after it starts, and pools that stay open for it. `laravel::task::background` admits none then. | When a request ends early during a shutdown, or the shutdown cuts it off, its `TenantLeft` listeners can fail, or not finish. |
-| A migrator that locks across processes. | Tenantry takes a lock of its own in the tenant's database: an advisory lock on PostgreSQL, and `GET_LOCK` on MySQL and MariaDB. On SQLite, run one `tenants:migrate` at a time. |
+| A migrator that locks across processes. | Tenantry takes a lock of its own in the tenant's database: an advisory lock on PostgreSQL, and `GET_LOCK` on MySQL and MariaDB. On SQLite, let one process at a time create or migrate a tenant. |
+| A `refresh_database` that works with MariaDB's `innodb_snapshot_isolation`, which is on from MariaDB 11.6.2. MariaDB stops the delete in the framework's `refreshed_database` table with error 1020. | Some tests fail when the application boots. Turn the setting off on the test server: `SET GLOBAL innodb_snapshot_isolation = OFF`. |
+| The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |

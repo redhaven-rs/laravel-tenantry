@@ -1,8 +1,8 @@
 mod common;
 
-use common::{Project, User, assert_stopped, names, seed, statements};
+use common::{Project, User, assert_stopped, names, project, seed, statements};
 use laravel::db::{self, col};
-use laravel::model::{create, model, update};
+use laravel::model::{create, model, row, update};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
 
@@ -39,8 +39,12 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
                         db::table("projects").filter(col("projects.user_id").eq(User::id))
                     ))
                     .get(),
-                Project::query().truncate(),
             ]
+        );
+        // SQLite has no `truncate` statement, so there it is a `delete` of each row.
+        assert_stopped!(
+            Error::Unscoped { .. } | Error::Unchecked { .. },
+            [Project::query().truncate()]
         );
         assert_stopped!(
             Error::UnscopedInsert { .. },
@@ -50,10 +54,12 @@ async fn a_query_without_the_tenant_is_stopped_before_the_database(
     .await;
 
     // The eager load reads its user first. On SQLite, `truncate` opens a transaction first.
-    assert_eq!(
-        *statements.lock().unwrap(),
-        ["select `users`.* from `users` limit 1", "BEGIN", "ROLLBACK"]
-    );
+    let reached: Vec<_> = statements.lock().unwrap().drain(..).collect();
+    let reached = reached
+        .iter()
+        .filter(|sql| !["BEGIN", "ROLLBACK"].contains(&sql.as_str()));
+    let reached: Vec<_> = reached.map(|sql| sql.replace(['`', '"'], "")).collect();
+    assert_eq!(reached, ["select users.* from users limit 1"]);
     assert_eq!(names().await?, ["Alpha", "Beta", "Gamma"]);
     Ok(())
 }
@@ -83,7 +89,14 @@ async fn a_query_with_the_tenant_runs(_app: Application) -> laravel::Result<()> 
         let projects = Project::query().filter(tenant(1)).order_by(Project::id);
         assert_eq!(projects.pluck(Project::name).await?, ["Alpha", "Beta"]);
         assert_eq!(Project::query().filter(tenant(1)).count().await?, 2);
-        assert!(Project::query().filter(tenant(1)).find(3).await?.is_none());
+        let gamma = project("Gamma").await?;
+        assert!(
+            Project::query()
+                .filter(tenant(1))
+                .find(gamma)
+                .await?
+                .is_none()
+        );
 
         let owners = User::query()
             .join("projects", col("projects.user_id").eq(User::id))
@@ -114,11 +127,46 @@ async fn a_model_that_was_read_saves_and_deletes_itself(_app: Application) -> la
     seed().await?;
 
     run(1, || async {
-        let mut alpha = Project::query().filter(tenant(1)).find_or_fail(1).await?;
+        let alpha = project("Alpha").await?;
+        let mut alpha = Project::query()
+            .filter(tenant(1))
+            .find_or_fail(alpha)
+            .await?;
         update!(alpha { name: "Aleph" }).await?;
         assert_eq!(names().await?, ["Aleph", "Beta", "Gamma"]);
         alpha.delete().await?;
         assert_eq!(names().await?, ["Beta", "Gamma"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_new_model_is_the_only_row_that_is_read_by_its_key(
+    _app: Application,
+) -> laravel::Result<()> {
+    let taylor = seed().await?;
+    let gamma = project("Gamma").await?;
+
+    run(1, || async {
+        // MySQL returns no inserted row, so there the framework reads the new model by its key.
+        let project = |name: &'static str| {
+            create!(Project {
+                user_id: taylor.id,
+                name
+            })
+        };
+        let (delta, zeta) = tokio::try_join!(project("Delta"), project("Zeta"))?;
+        assert_eq!((delta.name, zeta.name), ("Delta".into(), "Zeta".into()));
+        assert_stopped!(Error::Unscoped { .. }, [Project::find(gamma)]);
+
+        let epsilon = row!(Project {
+            tenant_id: 1,
+            user_id: taylor.id,
+            name: "Epsilon"
+        });
+        Project::insert([epsilon]).await?;
+        assert_stopped!(Error::Unscoped { .. }, [Project::find(gamma)]);
         Ok(())
     })
     .await
@@ -161,18 +209,12 @@ fn renamed() -> Application {
         .with_providers(|providers| {
             providers.add(TenantryServiceProvider::new().tenant_table(documents));
         })
+        .refresh_database()
         .create()
 }
 
 #[laravel::test(app = renamed)]
 async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> laravel::Result<()> {
-    let connection = db::default_connection()?;
-    let documents = connection.schema().create("documents", |table| {
-        table.string("uuid").primary();
-        table.big_integer("team_id");
-        table.string("title");
-    });
-    documents.await?;
     let ours = || Document::query().filter(scope(Document::team_id));
 
     run(1, || async {
