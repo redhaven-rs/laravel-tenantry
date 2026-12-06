@@ -360,6 +360,12 @@ pub enum Error {
     /// MySQL or MariaDB gave no lock on a tenant's database for its migrations.
     #[error("another process held the lock on the tenant's migrations for a day")]
     MigrationLock,
+    /// The server can't name the tenant's database.
+    #[error(
+        "the database name `{database}` is longer than the server's limit of {limit}; \
+         use a shorter tenant ID or a shorter `TENANT_DATABASE_PREFIX`"
+    )]
+    LongDatabaseName { database: String, limit: usize },
     /// A statement used a tenant table outside both [`run`] and [`central`].
     #[error(
         "the statement at {location} uses the tenant table `{table}`, but no tenant is active; run it in \

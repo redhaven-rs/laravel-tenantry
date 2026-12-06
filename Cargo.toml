@@ -33,5 +33,9 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.2", default-features = false, features = [
+    "database-mysql",
+    "database-postgres",
+    "database-sqlite",
+] }
 tokio = { version = "1", features = ["time"] }

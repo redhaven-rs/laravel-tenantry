@@ -125,27 +125,68 @@ pub(crate) async fn register(id: &Id, tenant: Option<&Tenant>) -> laravel::Resul
         return Ok(name);
     }
 
-    let connection = match (&database.connection, tenant) {
+    let mut connection = match (&database.connection, tenant) {
         (Some(resolve), Some(tenant)) => resolve(tenant),
         (Some(resolve), None) => resolve(&registry::known(id.to_string()).await?),
         (None, _) => {
             let central = manager.configuration(&config.database.default)?;
+            let database_name = format!("{}{id}", database.prefix);
             let mut connection =
-                retarget(&central, &format!("{}{id}", database.prefix))?.idle_timeout(IDLE);
+                retarget(&central, |url| with_database(url, &database_name))?.idle_timeout(IDLE);
             if let Some(max_connections) = database.max_connections {
                 connection.max_connections = max_connections;
             }
             connection
         }
     };
+    let copy = copy().await?;
+    // Tenantry can't rename the database of a connection that isn't a URL.
+    if !copy.is_empty()
+        && let Ok(copied) = retarget(&connection, |url| with_suffix(url, &copy))
+    {
+        connection = copied;
+    }
     manager.add_connection(name.clone(), connection);
 
     Ok(name)
 }
 
-/// `connection`, to the database `database` on the same servers.
-fn retarget(connection: &ConnectionConfig, database: &str) -> Result<ConnectionConfig, Error> {
-    let swap = |url: &str| with_database(url, database).ok_or(Error::NotAUrl);
+/// The framework gives each running test a numbered copy of the application's database, such as
+/// `portal_2`. Returns the part of the name that numbers the copy, such as `_2`. A tenant's
+/// database gets the same part, so two running tests don't share it.
+async fn copy() -> laravel::Result<String> {
+    let config = laravel::config();
+    if config.app.env != Environment::Testing {
+        return Ok(String::new());
+    }
+    let central = db::manager().connection(&config.database.default)?;
+    let Source::Url(url) = &central.configuration().source else {
+        return Ok(String::new());
+    };
+    let (current, configured) = match central.driver() {
+        Driver::Postgres => ("SELECT current_database()::text", database_of(url)),
+        Driver::MySql | Driver::MariaDb => ("SELECT CAST(DATABASE() AS CHAR)", database_of(url)),
+        Driver::Sqlite => (FILE, file_stem(url)),
+    };
+    let current = central.query(current).scalar::<String>().await?;
+    let current = current.as_deref().and_then(file_stem);
+
+    Ok(current
+        .zip(configured)
+        .and_then(|(current, configured)| current.strip_prefix(configured))
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Reads the file of a SQLite database. An in-memory database has an empty one.
+const FILE: &str = "SELECT file FROM pragma_database_list WHERE name = 'main'";
+
+/// `connection`, with each of its URLs changed by `swap`.
+fn retarget(
+    connection: &ConnectionConfig,
+    swap: impl Fn(&str) -> Option<String>,
+) -> Result<ConnectionConfig, Error> {
+    let swap = |url: &str| swap(url).ok_or(Error::NotAUrl);
     let Source::Url(url) = &connection.source else {
         return Err(Error::NotAUrl);
     };
@@ -187,6 +228,35 @@ fn with_database(url: &str, database: &str) -> Option<String> {
 
     let server = &location[..=path_of(location)?];
     Some(format!("{server}{database}{options}"))
+}
+
+/// `url` with `suffix` after the name of its database. A SQLite file gets `suffix` before its
+/// extension, and an in-memory database stays as it is.
+fn with_suffix(url: &str, suffix: &str) -> Option<String> {
+    let (location, options) = url.split_at(url.find('?').unwrap_or(url.len()));
+    if !location.starts_with("sqlite:") {
+        return with_database(url, &format!("{}{suffix}", database_of(url)?));
+    }
+    let Some(stem) = file_stem(location) else {
+        return Some(url.to_owned());
+    };
+    let extension = location.len() - location.rsplit(['/', ':']).next()?.len() + stem.len();
+
+    Some(format!(
+        "{}{suffix}{}{options}",
+        &location[..extension],
+        &location[extension..]
+    ))
+}
+
+/// The name of a database, or of a SQLite file without its directory and its extension. `location`
+/// is a name, a file, or a SQLite URL. An in-memory database has no file.
+fn file_stem(location: &str) -> Option<&str> {
+    let location = &location[..location.find('?').unwrap_or(location.len())];
+    let file = location.rsplit(['/', ':']).next()?;
+    let stem = file.rfind('.').map_or(file, |dot| &file[..dot]);
+
+    (!stem.is_empty() && !location.ends_with(":memory:")).then_some(stem)
 }
 
 /// The database that a PostgreSQL or MySQL URL names.
@@ -296,6 +366,18 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
         return Ok(());
     };
     let created = async {
+        // PostgreSQL cuts a longer name, so two tenants could get one database.
+        let (length, limit) = match connection.driver() {
+            Driver::Postgres => (database.len(), 63),
+            _ => (database.chars().count(), 64),
+        };
+        if length > limit {
+            return Err(Error::LongDatabaseName {
+                database: database.clone(),
+                limit,
+            }
+            .into());
+        }
         if connection.driver() != Driver::Postgres {
             let sql = format!(
                 "CREATE DATABASE IF NOT EXISTS {}",
@@ -328,8 +410,9 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
-/// Drops the database of tenant `id`, and forgets its connection. SQLite has no databases to
-/// drop, so its tables are dropped.
+/// Drops the database of tenant `id`, and forgets its connection. On SQLite, other processes can
+/// hold a connection to the file, and a new file would leave them on the old one. So the file
+/// stays, and its tables are dropped.
 pub(crate) async fn destroy(id: &Id, tenant: &Tenant) -> laravel::Result<()> {
     if central().is_none() {
         return Ok(());
@@ -338,13 +421,22 @@ pub(crate) async fn destroy(id: &Id, tenant: &Tenant) -> laravel::Result<()> {
     let manager = db::manager();
     let connection = manager.connection(&name)?;
     manager.remove_connection(&name);
-    // Tests share a tenant's database, and the test's own connection to it stays open.
+
+    // A test's own connection to the database stays open, and the next test uses its tables.
     if laravel::config().app.env == Environment::Testing {
         return Ok(());
     }
 
     if connection.driver() == Driver::Sqlite {
-        let dropped = drop_all(&connection).await;
+        // Another process can drop the same tables at the same moment, and then a drop fails.
+        // The next try reads the tables that are left.
+        let mut dropped = drop_all(&connection).await;
+        for _ in 0..9 {
+            if dropped.is_ok() {
+                break;
+            }
+            dropped = drop_all(&connection).await;
+        }
         connection.close().await;
         return dropped;
     }
@@ -379,7 +471,9 @@ fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, 
     };
     let database = database_of(url).ok_or(Error::NotAUrl)?.to_owned();
 
-    let mut server = retarget(connection.configuration(), always_there)?;
+    let mut server = retarget(connection.configuration(), |url| {
+        with_database(url, always_there)
+    })?;
     server.read = None;
     server.init_sql.clear();
     server.max_connections = 1;
@@ -404,7 +498,7 @@ async fn statement(connection: &AnyConnection, sql: String) -> laravel::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{database_of, with_database};
+    use super::{database_of, file_stem, with_database, with_suffix};
 
     #[test]
     fn a_server_url_gets_the_database() {
@@ -443,6 +537,35 @@ mod tests {
             swapped("sqlite:///var/app.db?busy_timeout=5"),
             "sqlite:///var/tenant_acme.sqlite?busy_timeout=5&mode=rwc"
         );
+    }
+
+    #[test]
+    fn a_url_gets_a_suffix_after_the_name_of_its_database() {
+        let copied = |url| with_suffix(url, "_2").unwrap();
+
+        assert_eq!(
+            copied("mysql://app@db/tenant_acme?ssl-mode=required"),
+            "mysql://app@db/tenant_acme_2?ssl-mode=required"
+        );
+        assert_eq!(
+            copied("sqlite://database/tenant_acme.sqlite?mode=rwc"),
+            "sqlite://database/tenant_acme_2.sqlite?mode=rwc"
+        );
+        assert_eq!(copied("sqlite:acme"), "sqlite:acme_2");
+        assert_eq!(copied("sqlite::memory:"), "sqlite::memory:");
+        assert_eq!(with_suffix("postgres://db", "_2"), None);
+    }
+
+    #[test]
+    fn a_database_or_a_file_has_a_name() {
+        assert_eq!(file_stem("portal_2"), Some("portal_2"));
+        assert_eq!(file_stem("/var/app/database_2.sqlite"), Some("database_2"));
+        assert_eq!(
+            file_stem("sqlite://database/database.sqlite?mode=rwc"),
+            Some("database")
+        );
+        assert_eq!(file_stem("sqlite::memory:"), None);
+        assert_eq!(file_stem(""), None);
     }
 
     #[test]

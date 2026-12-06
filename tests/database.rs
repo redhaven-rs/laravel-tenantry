@@ -3,7 +3,7 @@ mod common;
 use std::future::IntoFuture;
 
 use common::{Note, assert_stopped, with_databases as create};
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{Error, TenantryServiceProvider, central, migrate, run, tenants};
@@ -95,6 +95,47 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
         Ok(())
     })
     .await
+}
+
+#[laravel::test(app = create)]
+async fn a_test_has_its_own_copy_of_each_tenants_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let name = match db::default_connection()?.driver() {
+        Driver::Postgres => "SELECT current_database()::text",
+        Driver::MySql | Driver::MariaDb => "SELECT CAST(DATABASE() AS CHAR)",
+        // Each connection to an in-memory database has a database of its own.
+        Driver::Sqlite => return Ok(()),
+    };
+    let database = || async {
+        db::default_connection()?
+            .query(name)
+            .scalar::<String>()
+            .await
+    };
+    tenants::create("acme").await?;
+
+    // The framework gives each running test a numbered copy of the application's database.
+    let central = database().await?.expect("the application has a database");
+    let copy = central.rsplit('_').next().unwrap();
+    let tenant = run("acme", database).await?;
+    assert_eq!(tenant, Some(format!("tenant_acme_unit_{copy}")));
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_database_name_that_the_server_cannot_hold_stops_the_create(
+    _app: Application,
+) -> laravel::Result<()> {
+    // A SQLite file has no such limit.
+    if db::default_connection()?.driver() == Driver::Sqlite {
+        return Ok(());
+    }
+    let long = "a".repeat(63);
+
+    assert_stopped!(Error::LongDatabaseName { .. }, [tenants::create(&long)]);
+    assert_eq!(tenants::find(&long).await?, None);
+    Ok(())
 }
 
 /// The queue's `database` connection, its failed jobs, its batches, and the workflow stores.

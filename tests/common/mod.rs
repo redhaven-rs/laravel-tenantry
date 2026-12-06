@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
-use laravel::model::{Draft, HasMany, Hooks, model, row};
+use laravel::model::{Draft, HasMany, Hooks, create, model, row};
 use laravel::testing::prelude::*;
 use laravel_tenantry::TenantryServiceProvider;
 
@@ -42,18 +42,21 @@ pub fn create() -> Application {
         .with_providers(|providers| {
             providers.add(TenantryServiceProvider::new().tenant_table("projects"));
         })
+        .refresh_database()
         .create()
 }
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_migrations(app_migrations())
         .with_config(|config, _| {
             config.database.default = "app".into();
             config.database.add_connection("app", memory());
         })
 }
 
+laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
 laravel::db::migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
 
 #[model]
@@ -77,43 +80,39 @@ pub fn with_provider(provider: TenantryServiceProvider) -> Application {
         .create()
 }
 
-/// A new, empty SQLite database for each connection that uses this configuration.
+/// The database of the application. `TENANTRY_TEST_DATABASE` holds the URL of a PostgreSQL, MySQL,
+/// or MariaDB database. Without it, each connection gets a new, empty SQLite database.
 pub fn memory() -> ConnectionConfig {
+    if let Ok(url) = std::env::var("TENANTRY_TEST_DATABASE") {
+        return ConnectionConfig::new(url);
+    }
     let mut connection = ConnectionConfig::new("sqlite::memory:");
     connection.max_connections = 1;
     connection
 }
 
-/// Taylor has Alpha and Beta in tenant 1 and Gamma in tenant 2. Abigail has no project.
-pub async fn seed() -> laravel::Result<()> {
-    let connection = db::default_connection()?;
-    connection
-        .schema()
-        .create("users", |table| {
-            table.id();
-            table.string("name");
-        })
-        .await?;
-    connection
-        .schema()
-        .create("projects", |table| {
-            table.id();
-            table.big_integer("tenant_id");
-            table.big_integer("user_id");
-            table.string("name");
-        })
-        .await?;
-    User::insert(row!([User { name: "Taylor" }, User { name: "Abigail" }])).await?;
+/// Taylor has Alpha and Beta in tenant 1 and Gamma in tenant 2. Abigail has no project. Returns
+/// Taylor.
+pub async fn seed() -> laravel::Result<User> {
+    let taylor = create!(User { name: "Taylor" }).await?;
+    create!(User { name: "Abigail" }).await?;
     let project = |tenant_id, name: &str| {
         row!(Project {
             tenant_id,
-            user_id: 1,
+            user_id: taylor.id,
             name
         })
     };
     Project::insert([project(1, "Alpha"), project(1, "Beta"), project(2, "Gamma")]).await?;
 
-    Ok(())
+    Ok(taylor)
+}
+
+/// The ID of the project with the name `name`. A database gives the next test other IDs.
+pub async fn project(name: &str) -> laravel::Result<i64> {
+    let ids = Project::query().filter(Project::name.eq(name));
+    let ids = laravel_tenantry::central(|| ids.pluck(Project::id)).await?;
+    Ok(ids[0])
 }
 
 /// The names of the projects of every tenant.

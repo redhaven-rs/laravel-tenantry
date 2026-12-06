@@ -41,7 +41,7 @@ fn app() -> Application {
 
 /// A tenant that is in the `tenants` table, and whose database isn't built.
 async fn unbuilt(id: &str, data: serde_json::Value) -> laravel::Result<()> {
-    central(|| db::table("tenants").insert(values! { id: id, data: data.to_string() })).await?;
+    central(|| db::table("tenants").insert(values! { id: id, data: &data })).await?;
     Ok(())
 }
 

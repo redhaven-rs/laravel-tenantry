@@ -1,0 +1,63 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: tenantry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: tenantry
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -psecret"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:11.7
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: tenantry
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - name: SQLite
+        run: cargo test
+      - name: PostgreSQL
+        run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
+      - name: MySQL
+        run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
+      # The framework's `refresh_database` fails with this setting on, which is MariaDB's default.
+      - name: Turn off snapshot isolation on MariaDB
+        run: mysql -h 127.0.0.1 -P 3307 -uroot -psecret -e "SET GLOBAL innodb_snapshot_isolation = OFF"
+      - name: MariaDB
+        run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry

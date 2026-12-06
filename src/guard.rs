@@ -1,7 +1,10 @@
 //! The guard that stops a query on a tenant table before it reaches the database, unless the
 //! query filters on the tenant.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::panic::Location;
+use std::sync::{Mutex, PoisonError};
 
 use laravel::db::{Driver, QueryInfo};
 use sqlparser::ast::{
@@ -81,11 +84,17 @@ type Stopped<'a> = (Violation, &'a TenantTable);
 
 pub(crate) struct Guard {
     tables: Vec<TenantTable>,
+    /// The places in the code that inserted into a tenant table on MySQL, with the position of
+    /// the table.
+    inserts: Mutex<HashMap<&'static Location<'static>, usize>>,
 }
 
 impl Guard {
     pub(crate) fn new(tables: Vec<TenantTable>) -> Self {
-        Self { tables }
+        Self {
+            tables,
+            inserts: Mutex::default(),
+        }
     }
 
     pub(crate) fn check(&self, query: &QueryInfo) -> laravel::Result<()> {
@@ -93,8 +102,22 @@ impl Guard {
         if matches!(scope, Some(Scope::Central)) {
             return Ok(());
         }
-        let Some((violation, table)) = self.violation(query.driver, &query.sql) else {
-            return Ok(());
+        // MySQL returns no inserted row. So the framework reads a new model back by its key, from
+        // the place in the code that inserted it. No other read comes from the place of an insert.
+        let inserts = || self.inserts.lock().unwrap_or_else(PoisonError::into_inner);
+        let created = match query.driver {
+            Driver::MySql => inserts()
+                .get(query.location)
+                .map(|&table| &self.tables[table]),
+            _ => None,
+        };
+        let (violation, table) = match self.inspect(query.driver, &query.sql, created) {
+            Ok(Some(table)) if query.driver == Driver::MySql => {
+                inserts().insert(query.location, table);
+                return Ok(());
+            }
+            Ok(_) => return Ok(()),
+            Err(stopped) => stopped,
         };
         let location = query.location;
         let (table, column) = (table.name.clone(), table.column.clone());
@@ -115,28 +138,40 @@ impl Guard {
         .into())
     }
 
-    fn violation(&self, driver: Driver, sql: &str) -> Option<Stopped<'_>> {
+    /// Checks `sql`, and returns the position of the tenant table that it inserts into. `created`
+    /// is the tenant table whose new row the statement can read back by its key.
+    fn inspect<'a>(
+        &'a self,
+        driver: Driver,
+        sql: &str,
+        created: Option<&'a TenantTable>,
+    ) -> Result<Option<usize>, Stopped<'a>> {
         // A statement can't use a table it doesn't name, so most statements skip the parser.
         let lowercase = sql.to_ascii_lowercase();
-        let named = self
+        let Some(named) = self
             .tables
             .iter()
-            .find(|table| lowercase.contains(&table.name.to_ascii_lowercase()))?;
+            .find(|table| lowercase.contains(&table.name.to_ascii_lowercase()))
+        else {
+            return Ok(None);
+        };
         let dialect: Box<dyn Dialect> = match driver {
             Driver::Postgres => Box::new(PostgreSqlDialect {}),
             Driver::MySql | Driver::MariaDb => Box::new(MySqlDialect {}),
             Driver::Sqlite => Box::new(SQLiteDialect {}),
         };
         let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
-            return Some((Violation::Unchecked, named));
+            return Err((Violation::Unchecked, named));
         };
         let mut checker = Checker {
             tables: &self.tables,
             named,
+            created,
+            inserted: None,
         };
         match statements.visit(&mut checker) {
-            ControlFlow::Break(violation) => Some(violation),
-            ControlFlow::Continue(()) => None,
+            ControlFlow::Break(stopped) => Err(stopped),
+            ControlFlow::Continue(()) => Ok(checker.inserted),
         }
     }
 }
@@ -145,6 +180,10 @@ struct Checker<'a> {
     tables: &'a [TenantTable],
     /// The first tenant table the statement's text names.
     named: &'a TenantTable,
+    /// The tenant table whose new row the statement can read back by its key.
+    created: Option<&'a TenantTable>,
+    /// The position of the tenant table that the statement inserts into.
+    inserted: Option<usize>,
 }
 
 /// A table in a `from` clause, with the conditions of the join that brought it in.
@@ -179,21 +218,26 @@ impl<'a> Visitor for Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn insert(&self, insert: &Insert) -> ControlFlow<Stopped<'a>> {
+    fn insert(&mut self, insert: &Insert) -> ControlFlow<Stopped<'a>> {
         let TableObject::TableName(name) = &insert.table else {
             return ControlFlow::Continue(());
         };
-        match self.tenant_table(name) {
-            Some(table)
-                if !insert
-                    .columns
-                    .iter()
-                    .any(|column| last(column).is_some_and(is(&table.column))) =>
-            {
-                ControlFlow::Break((Violation::Insert, table))
-            }
-            _ => ControlFlow::Continue(()),
+        let Some(table) = self.tenant_table(name) else {
+            return ControlFlow::Continue(());
+        };
+        let columns = &insert.columns;
+        if !columns
+            .iter()
+            .any(|column| last(column).is_some_and(is(&table.column)))
+        {
+            return ControlFlow::Break((Violation::Insert, table));
         }
+        self.inserted = self
+            .tables
+            .iter()
+            .position(|other| std::ptr::eq(other, table));
+
+        ControlFlow::Continue(())
     }
 
     fn update(&self, update: &Update) -> ControlFlow<Stopped<'a>> {
@@ -223,7 +267,7 @@ impl<'a> Checker<'a> {
     /// value, and that `selection` or the table's own join ANDs at its top level.
     ///
     /// A write to one row by its key passes without it, because that is how a model that was
-    /// already read saves and deletes itself.
+    /// already read saves and deletes itself. So does the read of a new row of `created`.
     fn scoped<'s>(
         &self,
         from: impl IntoIterator<Item = &'s TableWithJoins>,
@@ -245,7 +289,11 @@ impl<'a> Checker<'a> {
                     .chain(conjuncts(source.on))
                     .any(|condition| pins(condition, column, source, sole))
             };
-            if !pinned(&table.column) && !(write && pinned(&table.key)) {
+            let by_key = write
+                || self
+                    .created
+                    .is_some_and(|created| std::ptr::eq(created, table));
+            if !pinned(&table.column) && !(by_key && pinned(&table.key)) {
                 return ControlFlow::Break((Violation::Query, table));
             }
         }
@@ -377,14 +425,14 @@ mod tests {
     /// Checks `sql` as it is, and again on a table that names its own columns.
     fn stopped(driver: Driver, sql: &str) -> bool {
         let stopped = Guard::new(vec!["projects".into()])
-            .violation(driver, sql)
-            .is_some();
+            .inspect(driver, sql, None)
+            .is_err();
         let sql = sql
             .replace("tenant_id", "team_id")
             .replace("`id`", "`uuid`")
             .replace(r#""id""#, r#""uuid""#);
         assert_eq!(
-            renamed().violation(driver, &sql).is_some(),
+            renamed().inspect(driver, &sql, None).is_err(),
             stopped,
             "{sql}"
         );
@@ -506,13 +554,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_row_that_was_created_is_read_back_by_its_key() {
+        let guard = Guard::new(vec!["projects".into(), "tasks".into()]);
+        let created =
+            |table: usize, sql| guard.inspect(Driver::MySql, sql, Some(&guard.tables[table]));
+        let insert = "insert into `tasks` (`tenant_id`, `name`) values (?, ?)";
+        let read = "select `projects`.* from `projects` where `projects`.`id` = ? limit 1";
+
+        assert!(matches!(
+            guard.inspect(Driver::MySql, insert, None),
+            Ok(Some(1))
+        ));
+        assert!(guard.inspect(Driver::MySql, read, None).is_err());
+        assert!(matches!(created(0, read), Ok(None)));
+        assert!(created(1, read).is_err());
+        for sql in [
+            "select * from `projects`",
+            "select * from `projects` where `id` > ?",
+            "select * from `projects` where `id` = ? union select * from `projects`",
+            "select * from `projects` where `id` = ? or `id` = ?",
+        ] {
+            assert!(created(0, sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_table_with_its_own_columns_ignores_the_default_names() {
         for sql in [
             "select * from projects where tenant_id = ?",
             "update projects set name = ? where id = ?",
             "insert into projects (tenant_id, name) values (?, ?)",
         ] {
-            assert!(renamed().violation(Driver::Sqlite, sql).is_some(), "{sql}");
+            assert!(
+                renamed().inspect(Driver::Sqlite, sql, None).is_err(),
+                "{sql}"
+            );
         }
     }
 
