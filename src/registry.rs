@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::event::Event;
+use laravel::storage;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -111,7 +112,7 @@ pub struct TenantLeft {
     pub id: String,
 }
 
-/// A tenant was [deleted](delete), with its database.
+/// A tenant was [deleted](delete), with its database and its files.
 #[derive(Event)]
 pub struct TenantDeleted {
     pub tenant: Tenant,
@@ -407,7 +408,8 @@ async fn free(tenant: &Tenant) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn remove(id: &str) -> laravel::Result<()> {
+/// Removes the rows of the tenant with the ID `id`, and returns whether the tenant had a row.
+async fn remove(id: &str) -> laravel::Result<bool> {
     db::transaction(async |_| {
         for table in ["domains", "tenant_impersonations"] {
             db::table(table)
@@ -415,30 +417,62 @@ async fn remove(id: &str) -> laravel::Result<()> {
                 .delete()
                 .await?;
         }
-        db::table("tenants")
+        let removed = db::table("tenants")
             .filter(col("id").eq(id))
             .delete()
             .await?;
-        Ok(())
+        Ok(removed > 0)
     })
     .await
 }
 
-/// Deletes the tenant with the ID `id`: its row, its domains, and its database.
+/// Deletes the tenant with the ID `id`: its database, its directory on each disk, where
+/// [`path`](crate::path) puts its files, its domains, and its row.
 ///
-/// It dispatches [`TenantDeleted`]. In the `testing` environment, the database stays, because
-/// tests share it.
+/// It takes the tenant [down](down) first, so no request writes to a tenant that loses its
+/// database. The row goes last, so no new tenant gets the ID while the database or a file stays.
+/// Then it dispatches [`TenantDeleted`].
+///
+/// In the `testing` environment, the database stays, because tests share it. The directory
+/// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
+///
+/// The tenant's values in a cache store that the tenants share stay until they expire, because
+/// the framework can't remove the values of one [`key`](crate::key) prefix.
 ///
 /// # Errors
 ///
-/// Returns an error when the tenant doesn't exist, or when the database can't be dropped. The
-/// tenant's row is gone by then.
+/// Returns an error when the tenant doesn't exist, when the database can't be dropped, or when a
+/// disk can't delete the directory. The tenant stays then, down, and a second `delete` does the
+/// rest. It also returns the error of a listener that fails, and the tenant is gone then.
 pub async fn delete(id: &str) -> laravel::Result<()> {
     let tenant = known(id.to_owned()).await?;
+    let id = Id::new(id)?;
 
-    central(|| remove(id)).await?;
-    database::destroy(&Id::new(id)?, &tenant).await?;
+    down(id.as_str()).await?;
+    database::destroy(&id, &tenant).await?;
+    delete_files(&id).await?;
+    // Another `delete` of the same tenant can remove the row first. It dispatches the event.
+    if !central(|| remove(id.as_str())).await? {
+        return Err(Error::UnknownTenant { id: tenant.id }.into());
+    }
     TenantDeleted { tenant }.dispatch().await
+}
+
+/// Deletes the directory of the tenant from each disk. A disk that fails doesn't keep the
+/// directory on the other disks.
+async fn delete_files(id: &Id) -> laravel::Result<()> {
+    let directory = tenant::directory(id);
+    let mut deleted = Ok(());
+    for name in laravel::config().filesystems.disks.keys() {
+        // Each application has an `s3` disk, which is invalid without a bucket. The application
+        // can't write to a disk with an invalid configuration, so it holds no files.
+        let Ok(disk) = storage::disk(name) else {
+            continue;
+        };
+        deleted = deleted.and(disk.delete_directory(&directory).await);
+    }
+
+    deleted
 }
 
 /// Changes what the application keeps about the tenant with the ID `id`, and returns the tenant.
