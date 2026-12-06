@@ -300,14 +300,20 @@ pub fn key(name: impl AsRef<str>) -> String {
 /// # }
 /// ```
 ///
-/// Outside a tenant, it returns `path`.
+/// Outside a tenant, it returns `path`. [`tenants::delete`](crate::tenants::delete) deletes the
+/// tenant's directory from each disk.
 #[must_use]
 pub fn path(path: impl AsRef<str>) -> String {
     let path = path.as_ref();
     match current() {
-        Ok(id) => format!("tenants/{id}/{}", path.trim_start_matches('/')),
+        Ok(id) => format!("{}/{}", directory(&id), path.trim_start_matches('/')),
         Err(_) => path.to_owned(),
     }
+}
+
+/// The directory that holds the files of the tenant with the ID `id`, on each disk.
+pub(crate) fn directory(id: &Id) -> String {
+    format!("tenants/{id}")
 }
 
 /// Returns `name` as a broadcast channel of the current tenant, such as `tenants.acme.orders.5`.

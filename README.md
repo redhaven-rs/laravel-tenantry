@@ -152,6 +152,10 @@ tenants::delete("acme").await?;
 
 With a tenant database, `create` also creates the database and migrates it. `delete` also drops the database.
 
+`delete` also deletes the tenant's directory, `tenants/<id>`, from each disk. [`path`](#cache-redis-files-and-urls) puts a tenant's files there.
+
+`delete` takes the tenant down first, so no request writes to a tenant that loses its database. It removes the tenant's row last. When the database can't be dropped, or a disk can't delete the directory, `delete` returns the error and the tenant stays, down. So no new tenant gets the ID while the old database or an old file exists. Correct the cause and call `delete` again. When the database couldn't be dropped, nothing is gone yet, and `tenants::up` brings the tenant back. After a disk fails, the database is gone. `tenants:migrate` builds it again, empty, until the second `delete` drops it.
+
 `create` builds the database first, and writes the tenant's rows last. Things to know:
 
 - A `create` that fails, or that ends before its end, keeps no tenant. Its database can stay, with some of the migrations, and the next `create` of the same ID completes it. What its listeners did also stays, such as a job that they dispatched.
@@ -390,6 +394,8 @@ let link = tenant().await?.url(&link);                        // Some("https://a
 
 `Tenant::url` puts a path, or a URL of the application, on the tenant's first domain. It keeps the scheme and the port of `APP_URL`. It returns `None` for a tenant without a domain.
 
+`tenants::delete` deletes the directory that `path` uses, so keep each file of a tenant under `path`. It can't remove a tenant's `key` values from a shared store, because the framework's cache has no removal by prefix. Those values stay until they expire, and a new tenant with the same ID reads them. So give each value an expiry, and don't use the ID of a deleted tenant again while its values live.
+
 Use `key` for each value in a store that the tenants share: a cache entry, a Redis key, a lock, or a rate limiter's key. The cache and the sessions in a tenant's own database need no `key`.
 
 The framework's `Throttle` middleware counts a client by user ID or by IP address only. In a shared store, the user `1` of two tenants then shares one count. `laravel_tenantry::throttle` counts each tenant apart:
@@ -501,6 +507,15 @@ app.get("http://acme.test/api/projects")
 
 With a tenant database, `create` builds the database once, and it stays between test runs. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
 
+`delete` does delete the tenant's directory in a test. Without a fake, that is the directory on the real disk, which your development tenants use too. So fake each disk in a test that deletes a tenant:
+
+```rust
+storage::fake("local")?;
+storage::fake("public")?;
+
+tenants::delete("acme").await?;
+```
+
 Point a database assertion at the tenant's connection, which is `tenant_` and the ID:
 
 ```rust
@@ -519,7 +534,7 @@ central(|| app.assert_database_count("projects", 1)).await;
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - The guard doesn't see queries that you send through SQLx directly.
 - One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
-- A deleted tenant's files and cache values stay. Remove them in a `TenantDeleted` listener.
+- A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
 
 ### Framework limits
 
@@ -530,6 +545,7 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A `database` feature that compiles without a driver. | Tenantry alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
 | A hook around every job, or at dispatch. A context value that belongs to one task, not to the whole request. | A job carries its tenant ID and names the `in_tenant` middleware. |
 | A cache prefix or a disk root that can change for each request. A key prefix on a Redis connection. A way for a package to wrap a built-in cache store: `CacheManager` gives out a `Repository`, which hides the store. | You call `key` and `path` yourself. `throttle` does it for a route's rate limit. |
+| A cache that removes the values of one prefix, or cache tags. The cache has `forget` for one key and `flush` for the whole store. | `tenants::delete` leaves the tenant's `key` values in a shared store. A new tenant with the same ID reads them until they expire. |
 | A hook that names the channels of a broadcast. | You put the tenant in each channel name, and check it with `is`. |
 | Configuration that can change for each request. The configuration is one value for the application. | No configuration for each tenant. Read a tenant's values with `tenant().await?.get("key")`, and pass them on. |
 | A URL root outside a request other than `APP_URL`. | You call `Tenant::url` in jobs and commands. |

@@ -1,12 +1,13 @@
 mod common;
 
-use common::{Note, assert_stopped, with_databases, with_provider};
+use common::{Note, assert_stopped, tenant_migrations, with_databases, with_provider};
 use laravel::config::database::ConnectionConfig;
-use laravel::event;
+use laravel::config::filesystems::LocalDisk;
 use laravel::testing::prelude::*;
+use laravel::{event, storage};
 use laravel_tenantry::{
     Error, Tenant, TenantCreated, TenantDeleted, TenantUpdated, TenantryServiceProvider, central,
-    run, tenant, tenants,
+    path, run, tenant, tenants,
 };
 use serde_json::json;
 
@@ -92,6 +93,8 @@ async fn tenant_returns_the_tenant_that_the_work_runs_as(_app: Application) -> l
 
 #[laravel::test(app = with_databases)]
 async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    storage::fake("public")?;
     tenants::create("acme").domain("acme.test").await?;
     let globex = tenants::create("globex").domain("globex.test").await?;
     let events = event::fake();
@@ -105,6 +108,88 @@ async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
 
     // The domain is free again.
     tenants::create("acme").domain("acme.test").await?;
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
+async fn delete_removes_the_tenants_files_from_each_disk(_app: Application) -> laravel::Result<()> {
+    let local = storage::fake("local")?;
+    let public = storage::fake("public")?;
+    tenants::create("acme").await?;
+    tenants::create("globex").await?;
+    run("acme", || async {
+        local.put(&path("photos/old.png"), "acme").await?;
+        public.put(&path("logo.png"), "acme").await
+    })
+    .await?;
+    run("globex", || async {
+        local.put(&path("photos/old.png"), "globex").await
+    })
+    .await?;
+
+    tenants::delete("acme").await?;
+
+    // A new tenant with the same ID gets none of the files.
+    tenants::create("acme").await?;
+    let seen = run("acme", || async {
+        Ok::<_, laravel::Error>((
+            local.exists(&path("photos/old.png")).await?,
+            public.exists(&path("logo.png")).await?,
+        ))
+    })
+    .await?;
+    assert_eq!(seen, (false, false));
+    local
+        .assert_contents("tenants/globex/photos/old.png", "globex")
+        .await;
+    Ok(())
+}
+
+/// A file where the root of the disk `blocked` needs a directory, so the disk fails.
+const BLOCK: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/blocked-disk");
+
+fn with_a_blocked_disk() -> Application {
+    let _ = std::fs::remove_dir_all(BLOCK);
+    std::fs::write(BLOCK, "").unwrap();
+    common::configure()
+        .with_config(|config, _| {
+            let root = format!("{BLOCK}/root");
+            config.filesystems.add_disk("blocked", LocalDisk::new(root));
+        })
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().tenant_database(tenant_migrations()));
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_a_blocked_disk)]
+async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
+    _app: Application,
+) -> laravel::Result<()> {
+    let local = storage::fake("local")?;
+    storage::fake("public")?;
+    let acme = tenants::create("acme").domain("acme.test").await?;
+    run("acme", || async {
+        local.put(&path("photos/old.png"), "acme").await
+    })
+    .await?;
+    let events = event::fake();
+
+    assert!(tenants::delete("acme").await.is_err());
+
+    // The ID isn't free while a disk can still hold the tenant's files.
+    let kept = Tenant { down: true, ..acme };
+    assert_eq!(tenants::find("acme").await?, Some(kept));
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create("acme")]);
+    events.assert_not_dispatched::<TenantDeleted>();
+
+    std::fs::remove_file(BLOCK)?;
+    tenants::delete("acme").await?;
+
+    assert_eq!(tenants::find("acme").await?, None);
+    events.assert_dispatched_where::<TenantDeleted>(|event| event.tenant.id == "acme");
+    local.assert_missing("tenants/acme/photos/old.png").await;
     Ok(())
 }
 

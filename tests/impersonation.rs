@@ -81,6 +81,8 @@ async fn a_token_expires_after_a_minute(app: Application) -> laravel::Result<()>
 
 #[laravel::test(app = app)]
 async fn a_deleted_tenant_loses_its_tokens(app: Application) -> laravel::Result<()> {
+    laravel::storage::fake("local")?;
+    laravel::storage::fake("public")?;
     tenants().await?;
     impersonation::start("acme", 5, "/").await?;
 
