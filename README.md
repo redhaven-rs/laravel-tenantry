@@ -1,5 +1,7 @@
 # Tenantry
 
+<img width="1734" height="907" alt="Tenantry architectural identity banner" src="https://github.com/user-attachments/assets/cebb884a-6ab9-4a55-85f8-4a48ee74e723" />
+
 Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework).
 
 Tenantry finds the tenant of each request and runs the request as that tenant. A tenant's data can live in the application's database, in a database of its own, or in both.
