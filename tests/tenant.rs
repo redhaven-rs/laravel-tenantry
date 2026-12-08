@@ -320,7 +320,7 @@ fn with_listeners_and_databases() -> Application {
 
 #[laravel::test(app = with_listeners_and_databases)]
 async fn the_migrations_of_a_tenant_run_as_the_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create("built").await?;
+    tenants::create().id("built").await?;
 
     assert_eq!(
         heard(&["built"]),
@@ -346,7 +346,7 @@ fn with_a_listener_that_migrates() -> Application {
 
 #[laravel::test(app = with_a_listener_that_migrates)]
 async fn a_listener_can_migrate_the_tenant_that_work_enters(_app: Application) {
-    let created = async { tenants::create("relisten").await };
+    let created = async { tenants::create().id("relisten").await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     let relisten = created.expect("the migrations wait for themselves");
@@ -359,7 +359,7 @@ fn with_a_listener_that_creates() -> Application {
         .with_events(|events, _| {
             events.listen(
                 async |event: Event<TenantEntered>| match event.id.as_str() {
-                    "outer" => tenants::create("inner").await.map(drop),
+                    "outer" => tenants::create().id("inner").await.map(drop),
                     _ => Ok(()),
                 },
             );
@@ -373,7 +373,7 @@ fn with_a_listener_that_creates() -> Application {
 
 #[laravel::test(app = with_a_listener_that_creates)]
 async fn a_listener_of_a_create_can_create_a_tenant(_app: Application) -> laravel::Result<()> {
-    let created = async { tenants::create("outer").await };
+    let created = async { tenants::create().id("outer").await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     created.expect("the creates wait for each other")?;
@@ -390,7 +390,7 @@ fn with_a_migration_that_migrates() -> Application {
 
 #[laravel::test(app = with_a_migration_that_migrates)]
 async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Result<()> {
-    let created = async { tenants::create("migrating").await };
+    let created = async { tenants::create().id("migrating").await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     let error = created
@@ -430,7 +430,7 @@ fn with_a_listener_that_never_ends() -> Application {
 async fn a_create_that_ends_before_its_end_keeps_no_tenant(
     _app: Application,
 ) -> laravel::Result<()> {
-    let created = async { tenants::create("unbuilt").domain("unbuilt.test").await };
+    let created = async { tenants::create().id("unbuilt").domain("unbuilt.test").await };
     let created = tokio::time::timeout(std::time::Duration::from_millis(50), created).await;
 
     assert!(created.is_err(), "the listener ends");

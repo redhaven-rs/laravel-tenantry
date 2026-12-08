@@ -66,12 +66,13 @@ fn app(provider: TenantryServiceProvider) -> Application {
         })
         .refresh_database()
         .seed(async || {
-            tenants::create("acme")
+            tenants::create()
+                .id("acme")
                 .domain("acme.example.com")
                 .domain("acme")
                 .data(json!({ "name": "Acme" }))
                 .await?;
-            tenants::create(7).domain("seven.example.com").await?;
+            tenants::create().id(7).domain("seven.example.com").await?;
             Ok(())
         })
         .create()
@@ -385,7 +386,7 @@ fn with_the_app_url() -> Application {
 
 #[laravel::test(app = with_the_app_url)]
 async fn the_app_url_is_the_central_domain(app: Application) -> laravel::Result<()> {
-    tenants::create("acme").domain("acme").await?;
+    tenants::create().id("acme").domain("acme").await?;
 
     app.get("http://portal.test/whoami")
         .await

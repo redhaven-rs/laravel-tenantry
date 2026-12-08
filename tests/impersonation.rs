@@ -11,8 +11,8 @@ fn app() -> Application {
 }
 
 async fn tenants() -> laravel::Result<()> {
-    tenants::create("acme").await?;
-    tenants::create("globex").await?;
+    tenants::create().id("acme").await?;
+    tenants::create().id("globex").await?;
     Ok(())
 }
 

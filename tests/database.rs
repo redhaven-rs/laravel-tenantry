@@ -14,7 +14,7 @@ async fn bodies() -> laravel::Result<Vec<String>> {
 
 #[laravel::test(app = create)]
 async fn migrate_runs_the_pending_migrations_of_a_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
     assert_eq!(migrate("acme").await?, 0);
 
     // Only a tenant in the `tenants` table gets a database.
@@ -32,8 +32,8 @@ async fn a_second_create_keeps_the_connection_of_the_first(
     _app: Application,
 ) -> laravel::Result<()> {
     let (one, two) = tokio::join!(
-        tenants::create("twin").into_future(),
-        tenants::create("twin").into_future()
+        tenants::create().id("twin").into_future(),
+        tenants::create().id("twin").into_future()
     );
 
     let stopped: Vec<_> = [one, two].into_iter().filter_map(Result::err).collect();
@@ -48,8 +48,8 @@ async fn a_second_create_keeps_the_connection_of_the_first(
 
 #[laravel::test(app = create)]
 async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
-    tenants::create(42).await?;
+    tenants::create().id("acme").await?;
+    tenants::create().id(42).await?;
 
     run("acme", || create!(Note { body: "Buy anvils" })).await?;
     run(42, || {
@@ -81,7 +81,7 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
 
     for id in ["acme", "42", "007"] {
-        tenants::create(id).await?;
+        tenants::create().id(id).await?;
     }
 
     assert_eq!(connection().await?, "app");
@@ -113,7 +113,7 @@ async fn a_test_has_its_own_copy_of_each_tenants_database(
             .scalar::<String>()
             .await
     };
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
 
     // The framework gives each running test a numbered copy of the application's database.
     let central = database().await?.expect("the application has a database");
@@ -133,7 +133,10 @@ async fn a_database_name_that_the_server_cannot_hold_stops_the_create(
     }
     let long = "a".repeat(63);
 
-    assert_stopped!(Error::LongDatabaseName { .. }, [tenants::create(&long)]);
+    assert_stopped!(
+        Error::LongDatabaseName { .. },
+        [tenants::create().id(&long)]
+    );
     assert_eq!(tenants::find(&long).await?, None);
     Ok(())
 }
