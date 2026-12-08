@@ -131,7 +131,8 @@ Things to know:
 ```rust
 use laravel_tenantry::tenants;
 
-let acme = tenants::create("acme")
+let acme = tenants::create()
+    .id("acme")
     .domain("acme.example.com")
     .data(json!({ "name": "Acme", "plan": "pro" }))
     .await?;
@@ -150,6 +151,14 @@ tenants::update("acme", |data| data["plan"] = json!("pro")).await?;
 tenants::delete("acme").await?;
 ```
 
+Without `.id`, the tenant gets a new UUID as its ID, and `create` returns it in `Tenant::id`:
+
+```rust
+let tenant = tenants::create().domain("acme.example.com").await?;
+```
+
+Choose the ID only when you must, such as for the key of a team that your application already has. The examples here use `acme` because it is short. An ID that you choose can be the ID of a tenant that you deleted. The new tenant then gets what stays of the old one in a store that the tenants share: its cache values until they expire, and its sessions. No two tenants get the same UUID.
+
 `data` is a JSON column for what your application keeps about a tenant. The framework has one configuration for the application, so keep a tenant's own settings here.
 
 With a tenant database, `create` also creates the database and migrates it. `delete` also drops the database.
@@ -160,7 +169,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 
 `create` builds the database first, and writes the tenant's rows last. Things to know:
 
-- A `create` that fails, or that ends before its end, keeps no tenant. Its database can stay, with some of the migrations, and the next `create` of the same ID completes it. What its listeners did also stays, such as a job that they dispatched.
+- A `create` that fails, or that ends before its end, keeps no tenant. A `create` without `.id` that fails also drops the database that it made, because no other work can have that UUID. With `.id`, the database can stay, with some of the migrations, and the next `create` of the same ID completes it. A database also stays when the `create` ends before its end, or when the server is away for the drop too. What its listeners did also stays, such as a job that they dispatched.
 - No other work sees the tenant before its tables exist. A request, a `delete`, or a `migrate` for it gets "the tenant doesn't exist" until then. Only `run` with the same ID, in the same process, reaches the database during the build.
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
@@ -356,7 +365,7 @@ TenantryServiceProvider::new()
 
 Things to know:
 
-- An unused connection to a tenant's database closes after 60 seconds. A connection from `tenant_connection` keeps its own `idle_timeout`.
+- An unused connection to a tenant's database closes 60 to 120 seconds after its last use. A connection from `tenant_connection` keeps its own `idle_timeout`.
 - The queue's jobs, its failed jobs, its batches, and the workflow runs stay in the application's database. Set `DB_QUEUE_CONNECTION` and its siblings only for another choice.
 - Tenantry reads the default connection before your `with_config` runs. If you change the default connection there, also name the queue's connection there.
 - Sessions, the database cache, and the feature flags follow the default connection, so each tenant keeps its own. Their tables belong in the tenant migrations and in the application's migrations.
@@ -502,7 +511,7 @@ Tenantry doesn't carry the tenant for you. The framework copies the context valu
 Create a tenant, create its data inside `run`, and send requests to its domain:
 
 ```rust
-tenants::create("acme").domain("acme.test").await?;
+tenants::create().id("acme").domain("acme.test").await?;
 let anvil = run("acme", || Project::factory().create()).await?;
 
 app.get("http://acme.test/api/projects")
@@ -513,7 +522,7 @@ app.get("http://acme.test/api/projects")
 
 With a tenant database, each running test gets its own copy of a tenant's database, as it does of the application's database. The framework numbers its copies, such as `portal_2`, and the tenant's copy gets the same number: `tenant_acme_2`. A database that a `tenant_connection` URL names gets the number too. So tests run in parallel.
 
-`create` builds a copy once, and it stays between test runs. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. The number makes the name 2 or more characters longer, so keep the IDs in a test short. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
+`create` builds a copy once, and it stays between test runs. So choose the ID in a test on a server: a new UUID gets a new database in each run. Each test's rows are rolled back, as they are in the application's database. `delete` doesn't drop a database in the `testing` environment. The number makes the name 2 or more characters longer, so keep the IDs in a test short. Give the test databases a prefix of their own, such as `TENANT_DATABASE_PREFIX=test_tenant_`.
 
 On MariaDB 11.6.2 or later, turn off `innodb_snapshot_isolation` on the test server. With it on, which is the default, the framework's `refresh_database` stops some tests with "Record has changed since last read in table 'refreshed_database'". See the framework limits.
 
@@ -548,7 +557,19 @@ TENANTRY_TEST_DATABASE=mysql://root:secret@127.0.0.1:3306/tenantry cargo test
 TENANTRY_TEST_DATABASE=mariadb://root:secret@127.0.0.1:3307/tenantry cargo test
 ```
 
-The account must be able to create databases. The tests create copies of `tenantry`, and databases with the prefix `tenant_`.
+The account must be able to create databases. The tests create copies of `tenantry`, and databases with the prefix `tenant_` or `tenantry_`.
+
+An application in a test never commits, has one connection to each database, and keeps a tenant's database when it deletes the tenant. So `tests/production.rs` runs its applications in the `production` environment. Each of its tests has databases of its own: `tenantry_<test>` and the tenant databases with that prefix. Without `TENANTRY_TEST_DATABASE`, they are SQLite files in Cargo's temporary directory. It has three kinds of tests:
+
+- **Work at the same moment.** Creates, deletes, and changes of one tenant, and a `delete` while a second set of connections uses the tenant's database.
+- **Outages.** For each statement that `create`, `delete`, and `tenants:migrate` send, a test stops that statement, and then that statement and each later one. After each outage, no part of a tenant stays, and the same call works. The test stops a statement before it reaches the database. It doesn't end a connection or a server.
+- **Load.** Requests for 6 tenants at the same moment, while other tenants come and go. Each answer must be the tenant's own. `TENANTRY_LOAD_SECONDS` sets how long the load runs, and 2 seconds is the default:
+
+```sh
+TENANTRY_LOAD_SECONDS=3600 cargo test --test production many_tenants -- --nocapture
+```
+
+One test waits up to 130 seconds for an unused connection to close. It runs only when you ask: `cargo test --test production -- --ignored`.
 
 ## Limits
 
@@ -558,6 +579,7 @@ The account must be able to create databases. The tests create copies of `tenant
 - The guard doesn't see queries that you send through SQLx directly.
 - One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
+- MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before the framework records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 
 ### Framework limits
 

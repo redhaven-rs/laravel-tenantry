@@ -3,11 +3,12 @@ mod common;
 use common::{Note, assert_stopped, tenant_migrations, with_databases, with_provider};
 use laravel::config::database::ConnectionConfig;
 use laravel::config::filesystems::LocalDisk;
+use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::{event, storage};
 use laravel_tenantry::{
-    Error, Tenant, TenantCreated, TenantDeleted, TenantUpdated, TenantryServiceProvider, central,
-    path, run, tenant, tenants,
+    Error, Tenant, TenantCreated, TenantDeleted, TenantUpdated, TenantryServiceProvider, by,
+    central, path, run, tenant, tenants,
 };
 use serde_json::json;
 
@@ -19,7 +20,8 @@ async fn notes() -> laravel::Result<u64> {
 async fn create_keeps_the_tenant_and_builds_its_database(_app: Application) -> laravel::Result<()> {
     let events = event::fake();
 
-    let acme = tenants::create("acme")
+    let acme = tenants::create()
+        .id("acme")
         .domain("Acme.Example.com")
         .domain("acme.test")
         .data(json!({ "name": "Acme", "seats": 5 }))
@@ -37,10 +39,28 @@ async fn create_keeps_the_tenant_and_builds_its_database(_app: Application) -> l
     Ok(())
 }
 
+/// On a server, a test never drops a database, and a new UUID would leave one in each run.
+fn without_databases() -> Application {
+    with_provider(TenantryServiceProvider::new().identify(by::domain()))
+}
+
+#[laravel::test(app = without_databases)]
+async fn create_gives_a_tenant_a_new_uuid_without_an_id(_app: Application) -> laravel::Result<()> {
+    let one = tenants::create().domain("one.test").await?;
+    let two = tenants::create().await?;
+
+    let version = |id: &str| id.parse::<Uuid>().map(|uuid| uuid.get_version_num());
+    assert_eq!((version(&one.id), version(&two.id)), (Ok(4), Ok(4)));
+    assert_ne!(one.id, two.id);
+    assert_eq!(tenants::for_domain("one.test").await?, Some(one.clone()));
+    assert_eq!(run(&two.id, tenant).await?, two);
+    Ok(())
+}
+
 #[laravel::test(app = with_databases)]
 async fn the_registry_finds_tenants_from_inside_a_tenant(_app: Application) -> laravel::Result<()> {
-    let globex = tenants::create("globex").domain("globex.test").await?;
-    let acme = tenants::create("acme").await?;
+    let globex = tenants::create().id("globex").domain("globex.test").await?;
+    let acme = tenants::create().id("acme").await?;
 
     run("acme", async || {
         assert_eq!(tenants::all().await?, [acme.clone(), globex.clone()]);
@@ -50,7 +70,7 @@ async fn the_registry_finds_tenants_from_inside_a_tenant(_app: Application) -> l
         );
         assert_eq!(tenants::for_domain("acme.test").await?, None);
         assert_eq!(tenants::find("initech").await?, None);
-        assert_eq!(tenants::create("initech").await?.data, json!({}));
+        assert_eq!(tenants::create().id("initech").await?.data, json!({}));
         Ok::<_, laravel::Error>(())
     })
     .await?;
@@ -61,18 +81,19 @@ async fn the_registry_finds_tenants_from_inside_a_tenant(_app: Application) -> l
 
 #[laravel::test(app = with_databases)]
 async fn create_refuses_a_tenant_or_a_domain_that_exists(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme").domain("acme.test").await?;
+    tenants::create().id("acme").domain("acme.test").await?;
 
-    assert_stopped!(Error::TenantExists { .. }, [tenants::create("acme")]);
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create().id("acme")]);
     assert_stopped!(
         Error::DomainTaken { .. },
-        [tenants::create("globex")
+        [tenants::create()
+            .id("globex")
             .domain("globex.test")
             .domain("acme.test")]
     );
     assert_stopped!(
         Error::InvalidId,
-        [tenants::create("a b"), tenants::create("")]
+        [tenants::create().id("a b"), tenants::create().id("")]
     );
 
     assert_eq!(tenants::all().await?.len(), 1);
@@ -81,7 +102,8 @@ async fn create_refuses_a_tenant_or_a_domain_that_exists(_app: Application) -> l
 
 #[laravel::test(app = with_databases)]
 async fn tenant_returns_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
-    let acme = tenants::create("acme")
+    let acme = tenants::create()
+        .id("acme")
         .data(json!({ "name": "Acme" }))
         .await?;
 
@@ -95,8 +117,8 @@ async fn tenant_returns_the_tenant_that_the_work_runs_as(_app: Application) -> l
 async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
     storage::fake("local")?;
     storage::fake("public")?;
-    tenants::create("acme").domain("acme.test").await?;
-    let globex = tenants::create("globex").domain("globex.test").await?;
+    tenants::create().id("acme").domain("acme.test").await?;
+    let globex = tenants::create().id("globex").domain("globex.test").await?;
     let events = event::fake();
 
     tenants::delete("acme").await?;
@@ -107,7 +129,7 @@ async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
     assert_stopped!(Error::UnknownTenant { .. }, [tenants::delete("acme")]);
 
     // The domain is free again.
-    tenants::create("acme").domain("acme.test").await?;
+    tenants::create().id("acme").domain("acme.test").await?;
     Ok(())
 }
 
@@ -115,8 +137,8 @@ async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
 async fn delete_removes_the_tenants_files_from_each_disk(_app: Application) -> laravel::Result<()> {
     let local = storage::fake("local")?;
     let public = storage::fake("public")?;
-    tenants::create("acme").await?;
-    tenants::create("globex").await?;
+    tenants::create().id("acme").await?;
+    tenants::create().id("globex").await?;
     run("acme", || async {
         local.put(&path("photos/old.png"), "acme").await?;
         public.put(&path("logo.png"), "acme").await
@@ -130,7 +152,7 @@ async fn delete_removes_the_tenants_files_from_each_disk(_app: Application) -> l
     tenants::delete("acme").await?;
 
     // A new tenant with the same ID gets none of the files.
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
     let seen = run("acme", || async {
         Ok::<_, laravel::Error>((
             local.exists(&path("photos/old.png")).await?,
@@ -169,7 +191,7 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
 ) -> laravel::Result<()> {
     let local = storage::fake("local")?;
     storage::fake("public")?;
-    let acme = tenants::create("acme").domain("acme.test").await?;
+    let acme = tenants::create().id("acme").domain("acme.test").await?;
     run("acme", || async {
         local.put(&path("photos/old.png"), "acme").await
     })
@@ -181,7 +203,7 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
     // The ID isn't free while a disk can still hold the tenant's files.
     let kept = Tenant { down: true, ..acme };
     assert_eq!(tenants::find("acme").await?, Some(kept));
-    assert_stopped!(Error::TenantExists { .. }, [tenants::create("acme")]);
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create().id("acme")]);
     events.assert_not_dispatched::<TenantDeleted>();
 
     std::fs::remove_file(BLOCK)?;
@@ -195,8 +217,9 @@ async fn a_delete_that_fails_keeps_the_tenant_for_a_second_delete(
 
 #[laravel::test(app = with_databases)]
 async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel::Result<()> {
-    tenants::create("globex").domain("globex.test").await?;
-    tenants::create("acme")
+    tenants::create().id("globex").domain("globex.test").await?;
+    tenants::create()
+        .id("acme")
         .domain("acme.test")
         .data(json!({ "plan": "free" }))
         .await?;
@@ -220,7 +243,13 @@ async fn a_tenant_changes_its_data_and_its_domains(_app: Application) -> laravel
 
     // A central domain serves the application itself.
     let add = async |domain: &str| tenants::add_domain("acme", domain).await.map(drop);
-    let create = async |domain: &str| tenants::create("initech").domain(domain).await.map(drop);
+    let create = async |domain: &str| {
+        tenants::create()
+            .id("initech")
+            .domain(domain)
+            .await
+            .map(drop)
+    };
     for domain in ["LOCALHOST", "localhost."] {
         assert_stopped!(Error::CentralDomain { .. }, [add(domain), create(domain)]);
     }
@@ -318,7 +347,7 @@ fn a_tenant_needs_a_connection() {
 
 #[laravel::test(app = with_small_pools)]
 async fn a_setting_limits_the_connections_of_a_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
     run("acme", notes).await?;
 
     let manager = laravel::db::manager();
@@ -329,7 +358,7 @@ async fn a_setting_limits_the_connections_of_a_tenant(_app: Application) -> lara
 
 #[laravel::test(app = with_databases)]
 async fn work_as_an_unknown_tenant_leaves_no_connection(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
     let registered = |name| laravel::db::manager().connection(name).is_ok();
 
     assert_eq!(run("acme", notes).await?, 0);
@@ -401,7 +430,8 @@ fn with_connections() -> Application {
 
 #[laravel::test(app = with_connections)]
 async fn tenant_connection_gets_the_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create("acme")
+    tenants::create()
+        .id("acme")
         .data(json!({ "database": "sqlite::memory:" }))
         .await?;
 
@@ -415,7 +445,7 @@ async fn a_tenant_whose_database_cannot_be_built_is_not_kept(
 ) -> laravel::Result<()> {
     let missing = json!({ "database": "sqlite:///tenantry/no/such/directory/acme.sqlite" });
 
-    assert!(tenants::create("acme").data(missing).await.is_err());
+    assert!(tenants::create().id("acme").data(missing).await.is_err());
 
     assert_eq!(tenants::find("acme").await?, None);
     Ok(())
@@ -425,7 +455,8 @@ async fn a_tenant_whose_database_cannot_be_built_is_not_kept(
 async fn work_as_a_tenant_that_does_not_exist_reaches_no_database(
     _app: Application,
 ) -> laravel::Result<()> {
-    tenants::create("acme")
+    tenants::create()
+        .id("acme")
         .data(json!({ "database": "sqlite::memory:" }))
         .await?;
 

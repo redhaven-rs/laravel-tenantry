@@ -1,0 +1,840 @@
+//! Tests of what only a deployment runs. An application in a test never commits, has one
+//! connection to each database, and keeps a tenant's database when it deletes the tenant. So each
+//! test here has an application in the `production` environment, on databases of its own.
+
+mod common;
+
+use std::future::IntoFuture;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Note, Project, assert_stopped};
+use laravel::config::database::ConnectionConfig;
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::{self, AnyConnection, Driver, values};
+use laravel::foundation::ApplicationBuilder;
+use laravel::model::create;
+use laravel::prelude::*;
+use laravel::testing::prelude::*;
+use laravel_tenantry::{
+    Error, TenantryServiceProvider, by, central, id, migrate, run, scope, tenants,
+};
+use serde_json::json;
+
+/// The databases of one test. Each test has its own, so the tests run at the same time.
+struct Deployment {
+    /// The start of the name of each database of the test. No test's name starts another's.
+    name: &'static str,
+    /// `TENANTRY_TEST_DATABASE`: a database on the server that the test uses. Without it, the
+    /// test uses SQLite files.
+    server: Option<String>,
+}
+
+impl Deployment {
+    fn new(name: &'static str) -> Self {
+        let server = std::env::var("TENANTRY_TEST_DATABASE").ok();
+
+        Self { name, server }
+    }
+
+    /// The URL of the database with the name `database`.
+    fn url(&self, database: &str) -> String {
+        let Some(url) = &self.server else {
+            // A SQLite file takes one write at a time. Under the load, a request can wait longer
+            // than the usual 5 seconds for its turn.
+            let directory = self.directory();
+            return format!("sqlite://{directory}/{database}.sqlite?mode=rwc&busy_timeout=60000");
+        };
+
+        format!("{}{database}", &url[..=url.rfind('/').unwrap()])
+    }
+
+    fn directory(&self) -> String {
+        format!("{}/production/{}", env!("CARGO_TARGET_TMPDIR"), self.name)
+    }
+
+    /// A tenant's database is this prefix, then the tenant's ID.
+    fn prefix(&self) -> String {
+        format!("tenantry_{}_", self.name)
+    }
+
+    fn central(&self) -> String {
+        format!("tenantry_{}", self.name)
+    }
+
+    fn configure(&self) -> ApplicationBuilder {
+        let central = self.url(&self.central());
+
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("APP_ENV", "production")
+            .with_env("CENTRAL_DOMAINS", "app.test")
+            .with_env("TENANT_DATABASE_PREFIX", self.prefix())
+            .with_env("TENANT_DATABASE_MAX_CONNECTIONS", "3")
+            .with_migrations(common::app_migrations())
+            .with_config(move |config, _| {
+                config.database.default = "app".into();
+                config
+                    .database
+                    .add_connection("app", ConnectionConfig::new(central.clone()));
+            })
+    }
+
+    /// An application in which each tenant has a database of its own.
+    fn with_databases(&self) -> Application {
+        let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+
+        self.configure()
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+            .create()
+    }
+
+    /// Runs `test` in `app`, on new databases.
+    async fn run<T>(
+        &self,
+        app: Application,
+        test: impl AsyncFnOnce(Application) -> laravel::Result<T>,
+    ) -> laravel::Result<T> {
+        app.clone()
+            .scope(async || {
+                self.reset().await?;
+                app.command("migrate --force").await.assert_successful();
+                test(app).await
+            })
+            .await
+    }
+
+    /// Removes the databases that an earlier run of the test left.
+    async fn reset(&self) -> laravel::Result<()> {
+        let Some(server) = self.server() else {
+            let _ = std::fs::remove_dir_all(self.directory());
+            std::fs::create_dir_all(self.directory())?;
+            return Ok(());
+        };
+        let left = self.databases(&server).await?;
+        for database in left.iter().chain([&self.central()]) {
+            let force = match server.driver() {
+                Driver::Postgres => " WITH (FORCE)",
+                _ => "",
+            };
+            let drop = format!(
+                "DROP DATABASE IF EXISTS {}{force}",
+                quoted(&server, database)
+            );
+            server.query(AssertSqlSafe(drop)).statement().await?;
+        }
+        let create = format!("CREATE DATABASE {}", self.central());
+        server.query(AssertSqlSafe(create)).statement().await?;
+        server.close().await;
+
+        Ok(())
+    }
+
+    /// A connection to the server, on the database that always exists.
+    fn server(&self) -> Option<AnyConnection> {
+        let mut server = ConnectionConfig::new(self.server.clone()?);
+        server.max_connections = 1;
+
+        Some(db::manager().connect(server).unwrap())
+    }
+
+    /// The databases of the test's tenants that the server has.
+    async fn databases(&self, server: &AnyConnection) -> laravel::Result<Vec<String>> {
+        let names = match server.driver() {
+            Driver::Postgres => "SELECT datname::text FROM pg_database",
+            _ => "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata",
+        };
+        let names = server.query(names).select_as::<String>().await?;
+        let prefix = self.prefix();
+
+        Ok(names
+            .into_iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect())
+    }
+
+    /// The databases of the test's tenants that hold something. A server has a database or not.
+    /// A SQLite file stays, with tables or without them.
+    async fn holding(&self) -> laravel::Result<Vec<String>> {
+        if let Some(server) = self.server() {
+            let databases = self.databases(&server).await?;
+            server.close().await;
+            return Ok(databases);
+        }
+        let mut holding = Vec::new();
+        for file in std::fs::read_dir(self.directory())? {
+            let file = file?.file_name().into_string().unwrap();
+            let Some(database) = file.strip_suffix(".sqlite") else {
+                continue;
+            };
+            if !database.starts_with(&self.prefix()) {
+                continue;
+            }
+            let file = db::manager().connect(ConnectionConfig::new(self.url(database)))?;
+            let tables =
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+            if file.query(tables).scalar::<i64>().await? != Some(0) {
+                holding.push(database.to_owned());
+            }
+            file.close().await;
+        }
+
+        Ok(holding)
+    }
+
+    /// Whether the database of tenant `id` still holds something.
+    async fn left(&self, id: &str) -> laravel::Result<bool> {
+        let database = format!("{}{id}", self.prefix());
+
+        Ok(self.holding().await?.contains(&database))
+    }
+
+    /// Drops the database of tenant `id`, as a person does by hand.
+    async fn drop_by_hand(&self, id: &str) -> laravel::Result<()> {
+        let server = self
+            .server()
+            .expect("only a server keeps a table without its record");
+        let drop = format!("{}{id}", self.prefix());
+        let drop = format!("DROP DATABASE {}", quoted(&server, &drop));
+        server.query(AssertSqlSafe(drop)).statement().await?;
+        server.close().await;
+
+        Ok(())
+    }
+
+    /// A second set of connections to the database of tenant `id`, as another process of the
+    /// application has.
+    fn another_process(&self, id: &str) -> laravel::Result<AnyConnection> {
+        let connection = db::manager().connection(&format!("tenant_{id}"))?;
+
+        db::manager().connect(connection.configuration().clone())
+    }
+}
+
+/// `database` as the server reads a name. A UUID has `-` in it.
+fn quoted(server: &AnyConnection, database: &str) -> String {
+    match server.driver() {
+        Driver::Postgres => format!("\"{database}\""),
+        _ => format!("`{database}`"),
+    }
+}
+
+async fn notes() -> laravel::Result<u64> {
+    Note::query().count().await
+}
+
+/// Runs each piece of work at the same moment, each in a task of its own.
+async fn together<T, W>(work: impl IntoIterator<Item = W>) -> Vec<T>
+where
+    W: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let tasks: Vec<_> = work.into_iter().map(laravel::task::spawn).collect();
+    let mut done = Vec::new();
+    for task in tasks {
+        done.push(task.await.expect("the work doesn't panic"));
+    }
+
+    done
+}
+
+#[laravel::test]
+async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::Result<()> {
+    let deployment = Deployment::new("drop");
+    let test = async |_| {
+        tenants::create().id("acme").await?;
+        run("acme", || create!(Note { body: "old" })).await?;
+        let other = deployment.another_process("acme")?;
+        let read = || other.query("SELECT count(*) FROM notes").scalar::<i64>();
+        assert_eq!(read().await?, Some(1));
+
+        tenants::delete("acme").await?;
+        assert!(!deployment.left("acme").await?);
+        assert!(db::manager().connection("tenant_acme").is_err());
+
+        tenants::create().id("acme").await?;
+        assert_eq!(run("acme", notes).await?, 0);
+        // The server ended the other process's connection when it dropped the database, so the
+        // first statement on it can fail. The next one gets a new connection.
+        if read().await.is_err() {
+            assert_eq!(read().await?, Some(0));
+        }
+        assert_eq!(read().await?, Some(0));
+        other.close().await;
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn changes_to_one_tenant_at_the_same_moment_all_stay() -> laravel::Result<()> {
+    let deployment = Deployment::new("changes");
+    let test = async |_| {
+        tenants::create().id("acme").await?;
+
+        let changes = (0..12)
+            .map(|n| tenants::update("acme", move |data| data[format!("change_{n}")] = json!(n)));
+        for changed in together(changes).await {
+            changed?;
+        }
+
+        let acme = tenants::find_or_fail("acme").await?;
+        for n in 0..12 {
+            assert_eq!(acme.get::<i64>(&format!("change_{n}")), Some(n), "{acme:?}");
+        }
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn creates_and_deletes_of_one_tenant_at_the_same_moment_have_one_winner()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("winner");
+    let test = async |_| {
+        let created = together((0..6).map(|_| tenants::create().id("twin").into_future())).await;
+        let (won, lost): (Vec<_>, Vec<_>) = created.into_iter().partition(Result::is_ok);
+        assert_eq!(won.len(), 1);
+        for lost in lost {
+            assert_stopped!(Error::TenantExists { .. }, [async { lost }]);
+        }
+        assert_eq!(run("twin", notes).await?, 0);
+
+        let deleted = together((0..6).map(|_| tenants::delete("twin"))).await;
+        let (won, lost): (Vec<_>, Vec<_>) = deleted.into_iter().partition(Result::is_ok);
+        assert_eq!(won.len(), 1);
+        for lost in lost {
+            assert_stopped!(Error::UnknownTenant { .. }, [async { lost }]);
+        }
+        assert_eq!(tenants::find("twin").await?, None);
+        assert!(!deployment.left("twin").await?);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+/// How many sessions the server has on the database of tenant `id`.
+async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i64>> {
+    let Some(server) = deployment.server() else {
+        return Ok(None);
+    };
+    let database = format!("{}{id}", deployment.prefix());
+    let sessions = match server.driver() {
+        Driver::Postgres => {
+            db::query!(
+                &server,
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = {database}"
+            )
+        }
+        _ => db::query!(
+            &server,
+            "SELECT count(*) FROM information_schema.processlist WHERE db = {database}"
+        ),
+    };
+    let sessions = sessions.scalar::<i64>().await?;
+    server.close().await;
+
+    Ok(sessions)
+}
+
+#[laravel::test]
+#[ignore = "it waits for up to two minutes"]
+async fn an_unused_connection_to_a_tenants_database_closes() -> laravel::Result<()> {
+    let deployment = Deployment::new("idle");
+    let test = async |_| {
+        tenants::create().id("acme").await?;
+        run("acme", notes).await?;
+        // A SQLite file has no sessions to count.
+        let Some(open) = sessions(&deployment, "acme").await? else {
+            return Ok(());
+        };
+        assert_ne!(open, 0);
+
+        // SQLx looks for unused connections once in each 60 seconds. So a connection closes 60 to
+        // 120 seconds after its last use.
+        let used = Instant::now();
+        while sessions(&deployment, "acme").await? != Some(0) {
+            assert!(used.elapsed() < Duration::from_secs(130), "it stays open");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        assert!(used.elapsed() >= Duration::from_secs(55), "it closed early");
+        assert_eq!(run("acme", notes).await?, 0);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+/// Stops statements of the application before they reach the database, as a database that is
+/// away does. It doesn't stop a commit, or a statement that the framework sends through SQLx.
+#[derive(Default)]
+struct Faults {
+    sent: AtomicUsize,
+    first: AtomicUsize,
+    last: AtomicUsize,
+    stopped: Mutex<Vec<String>>,
+}
+
+/// No statement stops.
+const NONE: RangeInclusive<usize> = 0..=0;
+
+/// The two ways that the database goes away at the statement with the number `at`: for that
+/// statement only, and from that statement on.
+fn outages(at: usize) -> [RangeInclusive<usize>; 2] {
+    [at..=at, at..=usize::MAX]
+}
+
+impl Faults {
+    fn install() -> Arc<Self> {
+        let faults = Arc::new(Self::default());
+        db::manager().before_executing({
+            let faults = Arc::clone(&faults);
+            move |query| faults.check(&query.sql)
+        });
+        db::manager().before_starting_transaction({
+            let faults = Arc::clone(&faults);
+            move |_, _| faults.check("BEGIN")
+        });
+
+        faults
+    }
+
+    fn check(&self, sql: &str) -> laravel::Result<()> {
+        let sent = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        let stopped = self.first.load(Ordering::SeqCst)..=self.last.load(Ordering::SeqCst);
+        if !stopped.contains(&sent) {
+            return Ok(());
+        }
+        self.stopped.lock().unwrap().push(sql.to_owned());
+
+        Err(laravel::Error::msg("the database is away"))
+    }
+
+    /// Runs `work` while the statements with the numbers `stopped` stop. Returns what the work
+    /// returns, and how many statements it sent.
+    async fn during<T>(
+        &self,
+        stopped: RangeInclusive<usize>,
+        work: impl IntoFuture<Output = T>,
+    ) -> (T, usize) {
+        self.stopped.lock().unwrap().clear();
+        self.sent.store(0, Ordering::SeqCst);
+        self.first.store(*stopped.start(), Ordering::SeqCst);
+        self.last.store(*stopped.end(), Ordering::SeqCst);
+        let done = work.await;
+        self.first.store(0, Ordering::SeqCst);
+        self.last.store(0, Ordering::SeqCst);
+
+        (done, self.sent.load(Ordering::SeqCst))
+    }
+
+    /// The first statement that the last outage stopped.
+    fn stopped(&self) -> String {
+        self.stopped
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Runs `check` once for each statement that `work` sends and each way that the database goes
+/// away there. `check` gets an ID for a tenant of its own and the outage. Returns what each check
+/// that fails says.
+async fn each_outage(
+    faults: &Faults,
+    statements: usize,
+    check: impl AsyncFn(String, RangeInclusive<usize>) -> laravel::Result<()>,
+) -> Vec<String> {
+    let mut broken = Vec::new();
+    for at in 1..=statements {
+        for (rest, outage) in outages(at).into_iter().enumerate() {
+            let id = format!("at{at}{}", ["", "on"][rest]);
+            if let Err(error) = check(id.clone(), outage).await {
+                broken.push(format!("{id}, stopped `{}`: {error}", faults.stopped()));
+            }
+            // An outage that a check doesn't end would stop the next check.
+            faults.during(NONE, async {}).await;
+        }
+    }
+
+    broken
+}
+
+/// MySQL and MariaDB commit each schema statement on its own. So an outage between a table and the
+/// record of its migration leaves a table that the migration can't create again. The tenant's
+/// migrations then fail until a person corrects the database.
+fn left_a_table_without_its_record(faults: &Faults) -> laravel::Result<bool> {
+    let driver = db::default_connection()?.driver();
+    let commits_each_statement = matches!(driver, Driver::MySql | Driver::MariaDb);
+
+    Ok(commits_each_statement && faults.stopped().starts_with("INSERT INTO migrations"))
+}
+
+/// Returns an error unless `holds`.
+fn expect(holds: bool, otherwise: &str) -> laravel::Result<()> {
+    if holds {
+        return Ok(());
+    }
+
+    Err(laravel::Error::msg(otherwise.to_owned()))
+}
+
+#[laravel::test]
+async fn a_create_that_loses_the_database_keeps_no_part_of_a_tenant() -> laravel::Result<()> {
+    let deployment = Deployment::new("lost_create");
+    let test = async |_| {
+        let faults = Faults::install();
+        let (created, statements) = faults.during(NONE, tenants::create().id("whole")).await;
+        created?;
+
+        let check = async |id: String, outage| {
+            let (created, _) = faults.during(outage, tenants::create().id(&id)).await;
+
+            if tenants::find(&id).await?.is_none() {
+                expect(created.is_err(), "the create returned no error")?;
+                let connection = db::manager().connection(&format!("tenant_{id}"));
+                expect(connection.is_err(), "a connection stays")?;
+                if left_a_table_without_its_record(&faults)? {
+                    let again = tenants::create().id(&id).await;
+                    expect(again.is_err(), "the half-built database is used")?;
+                    deployment.drop_by_hand(&id).await?;
+                }
+                // The database is back, and the same create works.
+                tenants::create().id(&id).await?;
+            }
+            expect(run(&id, notes).await? == 0, "the tenant has notes")?;
+            tenants::delete(&id).await?;
+            expect(!deployment.left(&id).await?, "the database stays")
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn a_create_with_a_new_uuid_that_loses_the_database_drops_what_it_made() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("lost_uuid");
+    let test = async |_| {
+        let faults = Faults::install();
+        let (created, statements) = faults.during(NONE, tenants::create()).await;
+        created?;
+
+        let check = async |_, outage: RangeInclusive<usize>| {
+            let back = outage.end() == outage.start();
+            let before = deployment.holding().await?;
+            let (created, _) = faults.during(outage, tenants::create()).await;
+
+            if let Ok(tenant) = created {
+                tenants::delete(&tenant.id).await?;
+            }
+            expect(tenants::all().await?.len() == 1, "a tenant stays")?;
+            // A database that stays away can't drop a database.
+            if back {
+                expect(deployment.holding().await? == before, "a database stays")?;
+            }
+            Ok(())
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        // The databases of the outages that stayed don't stop a new tenant.
+        let tenant = tenants::create().await?;
+        assert_eq!(run(&tenant.id, notes).await?, 0);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn a_delete_that_loses_the_database_leaves_no_data_for_a_new_tenant() -> laravel::Result<()> {
+    let deployment = Deployment::new("lost_delete");
+    let test = async |_| {
+        let faults = Faults::install();
+        tenants::create().id("whole").await?;
+        let (deleted, statements) = faults.during(NONE, tenants::delete("whole")).await;
+        deleted?;
+
+        let check = async |id: String, outage| {
+            tenants::create().id(&id).await?;
+            run(&id, || create!(Note { body: "old" })).await?;
+
+            let (deleted, _) = faults.during(outage, tenants::delete(&id)).await;
+
+            // A tenant that stays is whole, and a second delete removes it.
+            if tenants::find(&id).await?.is_some() {
+                expect(deleted.is_err(), "the delete returned no error")?;
+                tenants::delete(&id).await?;
+            }
+            expect(!deployment.left(&id).await?, "the database stays")?;
+            tenants::create().id(&id).await?;
+            expect(
+                run(&id, notes).await? == 0,
+                "the new tenant has the old notes",
+            )?;
+            tenants::delete(&id).await
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn a_migrate_that_loses_the_database_finishes_on_the_next_run() -> laravel::Result<()> {
+    let deployment = Deployment::new("lost_migrate");
+    let test = async |app: Application| {
+        let faults = Faults::install();
+        // A tenant that is in the `tenants` table, and whose database isn't built.
+        let unbuilt = async |id: &str| {
+            let tenant = values! { id: id, data: &json!({}) };
+            central(|| db::table("tenants").insert(tenant)).await
+        };
+        unbuilt("whole").await?;
+        let (migrated, statements) = faults.during(NONE, migrate("whole")).await;
+        assert_eq!(migrated?, 1);
+
+        let check = async |id: String, outage| {
+            unbuilt(&id).await?;
+
+            let command = format!("tenants:migrate {id}");
+            faults.during(outage, app.command(&command)).await;
+
+            if left_a_table_without_its_record(&faults)? {
+                expect(migrate(&id).await.is_err(), "the migration ran again")?;
+                deployment.drop_by_hand(&id).await?;
+            }
+            migrate(&id).await?;
+            expect(migrate(&id).await? == 0, "a migration is still pending")?;
+            expect(run(&id, notes).await? == 0, "the tenant has notes")?;
+            tenants::delete(&id).await
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+/// `TENANTRY_LOAD_SECONDS`: how long a load test sends requests. A run of hours finds what a
+/// short run can't.
+fn load_time() -> Duration {
+    let seconds = std::env::var("TENANTRY_LOAD_SECONDS").ok();
+
+    Duration::from_secs(
+        seconds
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(2),
+    )
+}
+
+const TENANTS: u64 = 6;
+const WORKERS: u64 = 16;
+
+/// Sends requests for each tenant at the same moment, and checks that each answer is the
+/// tenant's own. Returns how many records each tenant made.
+async fn load(app: &Application) -> Vec<u64> {
+    let end = Instant::now() + load_time();
+    let workers = (0..WORKERS).map(|worker| {
+        let app = app.clone();
+        async move {
+            let mut made = vec![0; TENANTS as usize];
+            let mut round = worker;
+            while Instant::now() < end {
+                round += 1;
+                let tenant = round % TENANTS + 1;
+                let records = format!("http://t{tenant}.example.com/api/records");
+
+                let stored = app.post(&records).await;
+                assert_eq!(stored.text(), tenant.to_string(), "{}", stored.status());
+                made[tenant as usize - 1] += 1;
+                let read = app.get(&records).await;
+                assert_eq!(read.text(), format!("{tenant} 0"), "{}", read.status());
+                let central = app.get("http://app.test/api/whoami").await;
+                assert_eq!(central.text(), "central", "{}", central.status());
+            }
+            made
+        }
+    });
+
+    let mut made = vec![0; TENANTS as usize];
+    for worker in together(workers).await {
+        for (tenant, records) in worker.into_iter().enumerate() {
+            made[tenant] += records;
+        }
+    }
+    println!("{} records in {:?}", made.iter().sum::<u64>(), load_time());
+    made
+}
+
+async fn whoami() -> String {
+    id().unwrap_or_else(|_| "central".to_owned())
+}
+
+/// Writes a note with the tenant's ID, in work that the request spawns.
+async fn store_note() -> laravel::Result<String> {
+    let note = laravel_tenantry::spawn(async {
+        create!(Note {
+            body: id::<String>()?
+        })
+        .await
+    });
+
+    Ok(note
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??
+        .body)
+}
+
+/// Returns the tenant's ID, and how many notes in its database aren't its own.
+async fn foreign_notes() -> laravel::Result<String> {
+    let own: String = id()?;
+    let foreign = Note::query().filter(Note::body.ne(&own)).count().await?;
+
+    Ok(format!("{own} {foreign}"))
+}
+
+#[laravel::test]
+async fn requests_for_many_tenants_at_the_same_moment_stay_in_their_own_database()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("load_databases");
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_database(common::tenant_migrations());
+    let app = deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/whoami", whoami);
+                route.get("/records", foreign_notes);
+                route.post("/records", store_note);
+            });
+        })
+        .create();
+    let test = async |app: Application| {
+        for tenant in 1..=TENANTS {
+            let domain = format!("t{tenant}.example.com");
+            tenants::create().id(tenant).domain(domain).await?;
+        }
+
+        // Other tenants come and go during the load.
+        let churn = laravel::task::spawn({
+            let app = app.clone();
+            async move {
+                let end = Instant::now() + load_time();
+                let mut gone = Vec::new();
+                while Instant::now() < end {
+                    let domain = format!("churn{}.example.com", gone.len());
+                    let records = format!("http://{domain}/api/records");
+                    let tenant = tenants::create().domain(domain).await?;
+                    app.post(&records).await.assert_ok().assert_see(&tenant.id);
+                    tenants::delete(&tenant.id).await?;
+                    app.get(&records).await.assert_not_found();
+                    gone.push(tenant.id);
+                }
+                Ok::<_, laravel::Error>(gone)
+            }
+        });
+        let made = load(&app).await;
+        let gone = churn.await.expect("the churn doesn't panic")?;
+
+        for (tenant, made) in (1..=TENANTS).zip(made) {
+            let bodies = run(tenant, || Note::query().pluck(Note::body)).await?;
+            assert_eq!(bodies.len() as u64, made, "tenant {tenant}");
+            assert!(bodies.iter().all(|body| *body == tenant.to_string()));
+        }
+        assert_eq!(tenants::all().await?.len() as u64, TENANTS);
+        // The server has a database for each tenant that stays, and no other. A SQLite file stays.
+        if let Some(server) = deployment.server() {
+            assert_eq!(deployment.databases(&server).await?.len() as u64, TENANTS);
+            server.close().await;
+        } else {
+            for id in gone {
+                assert!(!deployment.left(&id).await?);
+            }
+        }
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}
+
+/// Writes a project with the tenant's ID as its name. The model's hook sets its `tenant_id`.
+async fn store_project() -> laravel::Result<String> {
+    let project = create!(Project {
+        user_id: 1,
+        name: id::<String>()?
+    });
+
+    Ok(project.await?.name)
+}
+
+/// Returns the tenant's ID, and how many projects that it reads aren't its own.
+async fn foreign_projects() -> laravel::Result<String> {
+    let own: String = id()?;
+    let ours = Project::query().filter(scope(Project::tenant_id));
+    let foreign = ours.filter(Project::name.ne(&own)).count().await?;
+
+    Ok(format!("{own} {foreign}"))
+}
+
+#[laravel::test]
+async fn requests_for_many_tenants_at_the_same_moment_stay_in_their_own_rows() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("load_rows");
+    let provider = TenantryServiceProvider::new()
+        .identify(by::domain())
+        .tenant_table("projects");
+    let app = deployment
+        .configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/whoami", whoami);
+                route.get("/records", foreign_projects);
+                route.post("/records", store_project);
+            });
+        })
+        .create();
+    let test = async |app: Application| {
+        for tenant in 1..=TENANTS {
+            let domain = format!("t{tenant}.example.com");
+            tenants::create().id(tenant).domain(domain).await?;
+        }
+
+        let made = load(&app).await;
+
+        let projects = central(|| Project::query().get()).await?;
+        assert_eq!(projects.len() as u64, made.iter().sum::<u64>());
+        for project in projects {
+            assert_eq!(project.name, project.tenant_id.to_string());
+        }
+        Ok(())
+    };
+
+    deployment.run(app, test).await
+}

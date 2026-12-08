@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::event::Event;
-use laravel::storage;
+use laravel::{storage, str};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -237,14 +237,16 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
     Ok(tenants)
 }
 
-/// Creates the tenant with the ID `id`: its row, its domains, and its migrated database.
+/// Creates a tenant: its row, its domains, and its migrated database.
+///
+/// The tenant gets a new UUID as its ID. [`Create::id`] gives it an ID that you choose.
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
 /// use laravel_tenantry::tenants;
 /// use serde_json::json;
 ///
-/// let acme = tenants::create("acme")
+/// let acme = tenants::create()
 ///     .domain("acme.example.com")
 ///     .data(json!({ "name": "Acme" }))
 ///     .await?;
@@ -258,13 +260,13 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 ///
 /// The database is built first, and the tenant's rows are written last. So a create that fails,
 /// or that ends before its end, keeps no tenant, and no other work sees a tenant without its
-/// tables. Until then, the work that builds the tenant reads it with [`tenant`](crate::tenant()).
+/// tables. A create that fails also drops the database that it made, when the ID is a new UUID. Until then, the work that builds the tenant reads it with [`tenant`](crate::tenant()).
 ///
 /// It also returns the error of a listener that fails. The tenant is kept then, because its
 /// database exists.
-pub fn create(id: impl ToString) -> Create {
+pub fn create() -> Create {
     Create {
-        id: id.to_string(),
+        id: None,
         domains: Vec::new(),
         data: Value::Object(serde_json::Map::new()),
     }
@@ -273,12 +275,23 @@ pub fn create(id: impl ToString) -> Create {
 /// A tenant to create. See [`create`].
 #[must_use = "a tenant is created when you await it"]
 pub struct Create {
-    id: String,
+    id: Option<String>,
     domains: Vec<String>,
     data: Value,
 }
 
 impl Create {
+    /// Gives the tenant the ID `id` in place of a new UUID, such as the key of a team that the
+    /// application already has.
+    ///
+    /// No other tenant has a new UUID, before or after. An ID that you choose can be the ID of a
+    /// tenant that you deleted. The new tenant then gets what stays of the old one under that ID,
+    /// such as values in a shared cache store.
+    pub fn id(mut self, id: impl ToString) -> Self {
+        self.id = Some(id.to_string());
+        self
+    }
+
     /// Adds a domain that serves the tenant.
     pub fn domain(mut self, domain: impl AsRef<str>) -> Self {
         self.domains.push(domain.as_ref().to_owned());
@@ -292,10 +305,12 @@ impl Create {
     }
 
     async fn run(self) -> laravel::Result<Tenant> {
-        let id = Id::new(&self.id)?;
+        let generated = self.id.is_none();
+        let chosen = self.id.unwrap_or_else(|| str::uuid().to_string());
+        let id = Id::new(&chosen)?;
         let domains = self.domains.iter().map(|domain| served(domain));
         let tenant = Tenant {
-            id: self.id,
+            id: chosen,
             data: self.data,
             domains: domains.collect::<Result<_, _>>()?,
             down: false,
@@ -303,7 +318,7 @@ impl Create {
 
         match database::connection(&id) {
             Some(connection) => {
-                database::one_at_a_time(build(&id, &tenant, connection)).await?;
+                database::one_at_a_time(build(&id, &tenant, connection, generated)).await?;
             }
             None => write(&tenant).await?,
         }
@@ -328,19 +343,37 @@ impl IntoFuture for Create {
 
 /// Builds the database of `tenant`, then writes its rows. The rows come last, so no other work
 /// sees the tenant before its tables exist, and a build that ends before its end keeps no tenant.
-async fn build(id: &Id, tenant: &Tenant, connection: String) -> laravel::Result<()> {
+///
+/// `generated` says that the ID is a new UUID. Then only this build can have made the database,
+/// so a build that fails drops it. An ID that the application chose can be in another process's
+/// build at the same moment, so that database stays.
+async fn build(
+    id: &Id,
+    tenant: &Tenant,
+    connection: String,
+    generated: bool,
+) -> laravel::Result<()> {
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
-    database::prepare(id, Some(tenant)).await?;
-    let written = write(tenant).await;
+    let built = match database::prepare(id, Some(tenant)).await {
+        Ok(_) => write(tenant).await,
+        Err(error) => Err(error),
+    };
     // Another process can create the same tenant at this moment. That tenant has the connection.
     let exists =
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
-    if written.as_ref().err().is_none_or(exists) {
-        unbuilt.0 = None;
+    match &built {
+        Err(error) if !exists(error) => {
+            if generated {
+                // The first error says why the build failed. A drop that fails too leaves the
+                // database, as a build with a chosen ID does.
+                let _ = database::destroy(id, tenant).await;
+            }
+        }
+        _ => unbuilt.0 = None,
     }
 
-    written
+    built
 }
 
 /// Forgets the connection of a tenant that `create` builds, unless the tenant gets its rows.
@@ -506,6 +539,9 @@ pub async fn update(id: &str, change: impl FnOnce(&mut Value) + Send) -> laravel
     central(|| {
         db::transaction(async |_| {
             let tenant = || db::table("tenants").filter(col("id").eq(id));
+            // SQLite has no row lock. There, a transaction that reads before it writes fails when
+            // another transaction writes. So this one writes first, and that locks the file.
+            tenant().update(values! { id: id }).await?;
             let stored = tenant().select(["data"]).lock_for_update();
             let Some(Stored { mut data }) = stored.get().await?.pop() else {
                 return Err(Error::UnknownTenant { id: id.to_owned() }.into());

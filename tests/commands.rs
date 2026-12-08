@@ -71,7 +71,7 @@ async fn migrate_builds_the_databases_of_the_tenants_it_names(
 
 #[laravel::test(app = app)]
 async fn migrate_without_an_id_migrates_every_tenant(app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
+    tenants::create().id("acme").await?;
     unbuilt("globex", json!({})).await?;
 
     app.command("tenants:migrate")
@@ -121,11 +121,12 @@ async fn list_shows_the_tenants_and_their_domains(app: Application) -> laravel::
         .assert_successful()
         .assert_error_output_contains("The application has no tenants.");
 
-    tenants::create("acme")
+    tenants::create()
+        .id("acme")
         .domain("acme.test")
         .domain("acme.example.com")
         .await?;
-    tenants::create("globex").await?;
+    tenants::create().id("globex").await?;
 
     app.command("tenants:list")
         .await
@@ -137,9 +138,9 @@ async fn list_shows_the_tenants_and_their_domains(app: Application) -> laravel::
 
 #[laravel::test(app = app)]
 async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
-    tenants::create("globex").await?;
-    tenants::create("initech").await?;
+    tenants::create().id("acme").await?;
+    tenants::create().id("globex").await?;
+    tenants::create().id("initech").await?;
 
     app.command("tenants:seed welcome --tenants=acme,globex")
         .await
@@ -160,8 +161,8 @@ async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<
 
 #[laravel::test(app = app)]
 async fn down_and_up_change_the_tenants_that_they_name(app: Application) -> laravel::Result<()> {
-    tenants::create("acme").await?;
-    tenants::create("globex").await?;
+    tenants::create().id("acme").await?;
+    tenants::create().id("globex").await?;
     let down = async || {
         let tenants = tenants::all().await?;
         Ok::<_, laravel::Error>(tenants.iter().map(|tenant| tenant.down).collect::<Vec<_>>())
