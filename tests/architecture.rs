@@ -1,0 +1,372 @@
+//! Rules for the shape of `src/`, read from its syntax. Each failure says how to fix it.
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use proc_macro2::{TokenStream, TokenTree};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Item, UseTree};
+
+/// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
+const LAYERS: [&str; 7] = [
+    "tenant",
+    "guard",
+    "database",
+    "registry",
+    "identify",
+    "impersonation",
+    "commands",
+];
+
+/// The uses that go up a layer. Each one closes a cycle. Remove them, and add none.
+const UPWARD: [(&str, &str, &str); 4] = [
+    (
+        "tenant",
+        "database",
+        "`run` registers the tenant's connection",
+    ),
+    ("tenant", "registry", "`run` reads the tenant's row"),
+    (
+        "database",
+        "registry",
+        "a connection resolver takes a `Tenant`",
+    ),
+    (
+        "registry",
+        "identify",
+        "the rules for domains live in `identify`",
+    ),
+];
+
+/// The framework's surfaces, and the only modules that use each one.
+const SURFACES: [(&str, &[&str], &str); 4] = [
+    (
+        "sqlparser",
+        &["guard"],
+        "Only the guard parses SQL. Ask the guard instead of parsing the SQL again.",
+    ),
+    (
+        "laravel_database",
+        &["commands", "database"],
+        "`laravel_database` is the framework's own crate, outside its public API. Put the call \
+         in `src/database.rs`, and use it from there.",
+    ),
+    (
+        "laravel::console",
+        &["commands"],
+        "Console commands live in `src/commands.rs`.",
+    ),
+    (
+        "laravel::http",
+        &["identify", "impersonation"],
+        "Requests are read in `src/identify.rs`. Give the code what it needs from the request, \
+         such as the tenant's ID, not the request.",
+    ),
+];
+
+/// The modules that may turn off the tenant guard with `central`.
+const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
+
+#[test]
+fn each_module_uses_only_the_modules_below_it() {
+    let source = Source::read();
+    let mut broken = Vec::new();
+    for module in source.modules.keys().filter(|module| *module != "lib") {
+        if !LAYERS.contains(&module.as_str()) {
+            broken.push(format!(
+                "src/{module}.rs has no layer. Add `{module}` to `LAYERS` in \
+                 tests/architecture.rs, above every module that it uses."
+            ));
+        }
+    }
+    for ((from, to), line) in source.uses() {
+        let upward = layer(&to) > layer(&from);
+        let known = UPWARD
+            .iter()
+            .any(|(a, b, _)| (*a, *b) == (from.as_str(), to.as_str()));
+        if upward && !known {
+            let below = LAYERS.get(..layer(&from)).unwrap_or_default().join("`, `");
+            broken.push(format!(
+                "src/{from}.rs:{line} uses `{to}`, which is above it. `{from}` uses only the \
+                 modules below it: `{below}`. Move what it needs from `{to}` down into one of \
+                 them, or into `{from}`."
+            ));
+        }
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn each_known_upward_use_still_exists() {
+    let uses = Source::read().uses();
+    let mut gone = Vec::new();
+    for (from, to, why) in UPWARD {
+        if !uses.contains_key(&(from.to_owned(), to.to_owned())) {
+            gone.push(format!(
+                "`{from}` no longer uses `{to}` ({why}). Delete its entry from `UPWARD` in \
+                 tests/architecture.rs, so that the use can't come back."
+            ));
+        }
+    }
+
+    assert!(gone.is_empty(), "\n{}\n", gone.join("\n"));
+}
+
+#[test]
+fn only_its_owners_use_each_framework_surface() {
+    let source = Source::read();
+    let mut broken = Vec::new();
+    for (module, paths) in &source.modules {
+        for (path, line) in paths {
+            let path = path.join("::");
+            for (surface, owners, why) in SURFACES {
+                let on_surface = path == surface || path.starts_with(&format!("{surface}::"));
+                if on_surface && !owners.contains(&module.as_str()) {
+                    broken.push(format!("src/{module}.rs:{line} uses `{surface}`. {why}"));
+                }
+            }
+        }
+    }
+    broken.dedup();
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn only_registry_identify_and_impersonation_turn_off_the_guard() {
+    let source = Source::read();
+    let mut broken = Vec::new();
+    for (module, paths) in &source.modules {
+        if CENTRAL.contains(&module.as_str()) {
+            continue;
+        }
+        for (path, line) in paths {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            let central = match path.as_slice() {
+                ["crate" | "tenant", "central"] | ["crate", "tenant", "central"] => true,
+                ["central"] => module == "lib",
+                _ => false,
+            };
+            if central {
+                broken.push(format!(
+                    "src/{module}.rs:{line} uses `central`, which turns off the tenant guard for \
+                     the work inside it. Only `{}` may. Run tenant work in `run`. Work on the \
+                     `tenants` and `domains` tables belongs in `src/registry.rs`.",
+                    CENTRAL.join("`, `"),
+                ));
+            }
+        }
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+fn layer(module: &str) -> usize {
+    LAYERS
+        .iter()
+        .position(|layer| *layer == module)
+        .unwrap_or(usize::MAX)
+}
+
+/// The paths in each file of `src/`, by module, with the line of each path.
+struct Source {
+    modules: BTreeMap<String, Vec<(Vec<String>, usize)>>,
+    /// The module that each name of the crate root comes from, such as `central` from `tenant`.
+    root: BTreeMap<String, String>,
+}
+
+impl Source {
+    fn read() -> Self {
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut modules = BTreeMap::new();
+        let mut root = BTreeMap::new();
+        for entry in fs::read_dir(src).expect("src/ is readable") {
+            let path = entry.expect("src/ is readable").path();
+            let module = path
+                .file_stem()
+                .expect("a file")
+                .to_string_lossy()
+                .into_owned();
+            let text = fs::read_to_string(&path).expect("a file of src/ is readable");
+            let file = syn::parse_file(&text).expect("a file of src/ parses");
+            if module == "lib" {
+                root = root_names(&file);
+            }
+            let mut paths = Paths::default();
+            paths.visit_file(&file);
+            modules.insert(module, paths.found);
+        }
+
+        Self { modules, root }
+    }
+
+    /// Each use of one module by another, with the first line of it.
+    fn uses(&self) -> BTreeMap<(String, String), usize> {
+        let mut uses = BTreeMap::new();
+        for (from, paths) in self.modules.iter().filter(|(module, _)| *module != "lib") {
+            for (path, line) in paths {
+                if let Some(to) = self.owner(path)
+                    && to != *from
+                {
+                    let first = uses.entry((from.clone(), to)).or_insert(*line);
+                    *first = (*first).min(*line);
+                }
+            }
+        }
+        uses
+    }
+
+    /// The module that a path through the crate root names. `None` for an item of the root.
+    fn owner(&self, path: &[String]) -> Option<String> {
+        let [first, name, ..] = path else {
+            return None;
+        };
+        if first != "crate" {
+            return None;
+        }
+        if LAYERS.contains(&name.as_str()) {
+            return Some(name.clone());
+        }
+        self.root.get(name).cloned()
+    }
+}
+
+/// The names that `lib.rs` takes from its modules, such as `pub use self::tenant::run`.
+fn root_names(lib: &syn::File) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for item in &lib.items {
+        match item {
+            Item::Use(item) => {
+                for path in expand(&item.tree) {
+                    if let [first, module, .., name] = path.as_slice()
+                        && first == "self"
+                    {
+                        names.insert(name.clone(), module.clone());
+                    }
+                }
+            }
+            Item::Mod(item) => {
+                let uses = item.content.iter().flat_map(|(_, items)| items);
+                for path in uses.filter_map(|item| match item {
+                    Item::Use(item) => Some(expand(&item.tree)),
+                    _ => None,
+                }) {
+                    if let Some([_, module, ..]) = path.first().map(Vec::as_slice) {
+                        names.insert(item.ident.to_string(), module.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Each path that a `use` item names, such as `crate::tenant::Id` in `use crate::tenant::{Id}`.
+fn expand(tree: &UseTree) -> Vec<Vec<String>> {
+    fn walk(tree: &UseTree, prefix: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
+        let mut leaf = |name: String| {
+            let mut path = prefix.clone();
+            path.push(name);
+            paths.push(path);
+        };
+        match tree {
+            UseTree::Path(tree) => {
+                prefix.push(tree.ident.to_string());
+                walk(&tree.tree, prefix, paths);
+                prefix.pop();
+            }
+            UseTree::Name(tree) => leaf(tree.ident.to_string()),
+            UseTree::Rename(tree) => leaf(tree.ident.to_string()),
+            UseTree::Glob(_) => leaf("*".to_owned()),
+            UseTree::Group(group) => {
+                for tree in &group.items {
+                    walk(tree, prefix, paths);
+                }
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    walk(tree, &mut Vec::new(), &mut paths);
+    paths
+}
+
+/// Collects each path of a file: in `use` items, in code, and in the tokens of macro calls.
+#[derive(Default)]
+struct Paths {
+    /// How many `mod` blocks deep the visit is.
+    depth: usize,
+    found: Vec<(Vec<String>, usize)>,
+}
+
+impl Paths {
+    fn add(&mut self, mut path: Vec<String>, line: usize) {
+        if path.first().is_some_and(|first| first == "super") {
+            // Inside a `mod` block, `super` is the module itself. At the top, it is the root.
+            if self.depth > 0 {
+                return;
+            }
+            path[0] = "crate".to_owned();
+        }
+        self.found.push((path, line));
+    }
+
+    fn add_tokens(&mut self, tokens: TokenStream) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            at += 1;
+            match token {
+                TokenTree::Group(group) => self.add_tokens(group.stream()),
+                TokenTree::Ident(first) => {
+                    let mut path = vec![first.to_string()];
+                    while let (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) =
+                        (tokens.get(at), tokens.get(at + 1))
+                        && a.as_char() == ':'
+                        && b.as_char() == ':'
+                        && let Some(TokenTree::Ident(next)) = tokens.get(at + 2)
+                    {
+                        path.push(next.to_string());
+                        at += 3;
+                    }
+                    if path.len() > 1 {
+                        self.add(path, first.span().start().line);
+                    }
+                }
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Paths {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        self.depth += 1;
+        visit::visit_item_mod(self, item);
+        self.depth -= 1;
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        let line = item.span().start().line;
+        for path in expand(&item.tree) {
+            self.add(path, line);
+        }
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let segments = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string());
+        self.add(segments.collect(), path.span().start().line);
+        visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        visit::visit_macro(self, mac);
+        self.add_tokens(mac.tokens.clone());
+    }
+}

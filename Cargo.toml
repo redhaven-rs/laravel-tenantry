@@ -38,6 +38,8 @@ laravel-rust = { version = "0.2", default-features = false, features = [
     "database-postgres",
     "database-sqlite",
 ] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["time"] }
 
 # Each target: the library, the tests, and `build.rs`. The rules for the library alone are at the
