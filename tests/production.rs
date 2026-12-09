@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,8 +143,9 @@ impl Deployment {
         Some(db::manager().connect(server).unwrap())
     }
 
-    /// The databases of the test's tenants that the server has.
-    async fn databases(&self, server: &AnyConnection) -> laravel::Result<Vec<String>> {
+    /// The databases of the test's tenants that the server has. A set, because the server lists
+    /// them in no fixed order.
+    async fn databases(&self, server: &AnyConnection) -> laravel::Result<BTreeSet<String>> {
         let names = match server.driver() {
             Driver::Postgres => "SELECT datname::text FROM pg_database",
             _ => "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata",
@@ -159,13 +161,13 @@ impl Deployment {
 
     /// The databases of the test's tenants that hold something. A server has a database or not.
     /// A SQLite file stays, with tables or without them.
-    async fn holding(&self) -> laravel::Result<Vec<String>> {
+    async fn holding(&self) -> laravel::Result<BTreeSet<String>> {
         if let Some(server) = self.server() {
             let databases = self.databases(&server).await?;
             server.close().await;
             return Ok(databases);
         }
-        let mut holding = Vec::new();
+        let mut holding = BTreeSet::new();
         for file in std::fs::read_dir(self.directory())? {
             let file = file?.file_name().into_string().unwrap();
             let Some(database) = file.strip_suffix(".sqlite") else {
@@ -178,7 +180,7 @@ impl Deployment {
             let tables =
                 "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
             if file.query(tables).scalar::<i64>().await? != Some(0) {
-                holding.push(database.to_owned());
+                holding.insert(database.to_owned());
             }
             file.close().await;
         }
