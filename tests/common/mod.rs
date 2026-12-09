@@ -1,5 +1,9 @@
-// Each test file uses a part of this module.
-#![allow(dead_code, unused_imports, unused_macros)]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    reason = "each test file uses a part of this module"
+)]
 
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +33,10 @@ pub struct Project {
 }
 
 impl Hooks for Project {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the trait declares the hook async"
+    )]
     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
         project.set(Project::tenant_id, laravel_tenantry::id()?);
 

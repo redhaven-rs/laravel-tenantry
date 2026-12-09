@@ -83,12 +83,14 @@ impl Tenant {
 /// A tenant was [created](create). Its database exists and is migrated.
 #[derive(Event)]
 pub struct TenantCreated {
+    /// The new tenant.
     pub tenant: Tenant,
 }
 
 /// A tenant's data or domains changed, through [`update`], [`add_domain`], or [`remove_domain`].
 #[derive(Event)]
 pub struct TenantUpdated {
+    /// The tenant after the change.
     pub tenant: Tenant,
 }
 
@@ -100,6 +102,7 @@ pub struct TenantUpdated {
 #[derive(Event)]
 #[event(at_dispatch)]
 pub struct TenantEntered {
+    /// The ID of the tenant that the work runs as.
     pub id: String,
 }
 
@@ -109,12 +112,14 @@ pub struct TenantEntered {
 #[derive(Event)]
 #[event(at_dispatch)]
 pub struct TenantLeft {
+    /// The ID of the tenant that the work ran as.
     pub id: String,
 }
 
 /// A tenant was [deleted](delete), with its database and its files.
 #[derive(Event)]
 pub struct TenantDeleted {
+    /// The tenant before the delete.
     pub tenant: Tenant,
 }
 
@@ -287,6 +292,10 @@ impl Create {
     /// No other tenant has a new UUID, before or after. An ID that you choose can be the ID of a
     /// tenant that you deleted. The new tenant then gets what stays of the old one under that ID,
     /// such as values in a shared cache store.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the public API takes a tenant ID by value, as `run` does"
+    )]
     pub fn id(mut self, id: impl ToString) -> Self {
         self.id = Some(id.to_string());
         self
@@ -365,9 +374,11 @@ async fn build(
     match &built {
         Err(error) if !exists(error) => {
             if generated {
-                // The first error says why the build failed. A drop that fails too leaves the
-                // database, as a build with a chosen ID does.
-                let _ = database::destroy(id, tenant).await;
+                // The first error says why the build failed, so the build returns it. A drop that
+                // fails too leaves the database, as a build with a chosen ID does.
+                if let Err(error) = database::destroy(id, tenant).await {
+                    laravel::report(error);
+                }
             }
         }
         _ => unbuilt.0 = None,

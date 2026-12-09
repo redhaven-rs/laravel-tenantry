@@ -2184,9 +2184,11 @@ dependencies = [
  "form_urlencoded",
  "laravel-rust",
  "laravel-rust-database",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sqlparser",
+ "syn 2.0.119",
  "thiserror",
  "tokio",
 ]

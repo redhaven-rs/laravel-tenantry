@@ -241,3 +241,156 @@ async fn a_table_names_its_tenant_column_and_its_key(_app: Application) -> larav
     })
     .await
 }
+
+/// The guard's promise, checked by the database: a statement that the guard lets through
+/// touches the rows of one tenant at most. The statements come from a small grammar. For each
+/// one, the database counts the tenants of the rows that it touches.
+#[laravel::test(app = common::create)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the test sends SQL that it generates, with no value from outside the test"
+)]
+async fn a_statement_that_the_guard_passes_touches_one_tenant_at_most(
+    _app: Application,
+) -> laravel::Result<()> {
+    use laravel::db::sqlx::AssertSqlSafe;
+
+    let taylor = seed().await?.id;
+    central(|| {
+        Project::insert([row!(Project {
+            tenant_id: 3,
+            user_id: taylor,
+            name: "Delta"
+        })])
+    })
+    .await?;
+    let app = db::manager().connection("app")?;
+
+    let (mut passed, mut stopped, mut spanning) = (0, 0, 0);
+    let mut broken = Vec::new();
+    for (statement, probe) in grammar(taylor) {
+        let count = central(|| app.query(AssertSqlSafe(probe)).scalar::<i64>()).await?;
+        let tenants = count.unwrap_or_default();
+        let sent = run(1, || async {
+            let query = app.query(AssertSqlSafe(statement.clone()));
+            if statement.starts_with("SELECT") {
+                query.select().await.map(drop)
+            } else {
+                query.statement().await.map(drop)
+            }
+        });
+        let guarded = match sent.await {
+            Ok(()) => false,
+            Err(error) if error.downcast_ref::<Error>().is_some() => true,
+            Err(error) => return Err(error),
+        };
+        if guarded {
+            stopped += 1;
+        } else {
+            passed += 1;
+            if statement.starts_with("DELETE") {
+                restore(taylor).await?;
+            }
+        }
+        if tenants > 1 {
+            spanning += 1;
+            if !guarded {
+                broken.push(format!("{statement}  -- {tenants} tenants"));
+            }
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "the guard passed statements on the rows of more than one tenant:\n{}",
+        broken.join("\n")
+    );
+    assert!(
+        passed > 0 && stopped > 0 && spanning > 0,
+        "the grammar misses a case"
+    );
+    Ok(())
+}
+
+/// Statements on `projects`, each with a query that counts the tenants of the rows it touches.
+fn grammar(user: i64) -> Vec<(String, String)> {
+    let conditions = |on: &str| {
+        let atoms = [
+            format!("{on}tenant_id = 1"),
+            format!("{on}tenant_id = 2"),
+            format!("{on}tenant_id <> 1"),
+            format!("{on}tenant_id > 0"),
+            format!("{on}tenant_id IN (1, 2)"),
+            format!("{on}tenant_id = {on}tenant_id"),
+            format!("{on}name = 'Alpha'"),
+            format!("{on}user_id = {user}"),
+            "1 = 1".to_owned(),
+        ];
+        let mut conditions = Vec::new();
+        for (at, a) in atoms.iter().enumerate() {
+            conditions.push(a.clone());
+            conditions.push(format!("NOT ({a})"));
+            for b in &atoms[at..] {
+                conditions.push(format!("({a}) AND ({b})"));
+                conditions.push(format!("({a}) OR ({b})"));
+            }
+        }
+        conditions
+    };
+
+    let mut statements = Vec::new();
+    for condition in conditions("") {
+        let probe = format!("SELECT COUNT(DISTINCT tenant_id) FROM projects WHERE {condition}");
+        for statement in [
+            format!("SELECT id FROM projects WHERE {condition}"),
+            format!("UPDATE projects SET name = name WHERE {condition}"),
+            format!("DELETE FROM projects WHERE {condition}"),
+        ] {
+            statements.push((statement, probe.clone()));
+        }
+    }
+    for condition in conditions("p.") {
+        let join = "FROM users u JOIN projects p ON p.user_id = u.id";
+        statements.push((
+            format!("SELECT u.name {join} WHERE {condition}"),
+            format!("SELECT COUNT(DISTINCT p.tenant_id) {join} WHERE {condition}"),
+        ));
+    }
+    for condition in conditions("projects.") {
+        statements.push((
+            format!(
+                "SELECT name FROM users WHERE EXISTS \
+                 (SELECT 1 FROM projects WHERE projects.user_id = users.id AND {condition})"
+            ),
+            format!(
+                "SELECT COUNT(DISTINCT projects.tenant_id) FROM users \
+                 JOIN projects ON projects.user_id = users.id WHERE {condition}"
+            ),
+        ));
+    }
+    statements
+}
+
+/// Puts back the projects that a statement could delete: Alpha and Beta of tenant 1, Gamma of
+/// tenant 2, and Delta of tenant 3.
+async fn restore(user_id: i64) -> laravel::Result<()> {
+    let project = |tenant_id, name: &str| {
+        row!(Project {
+            tenant_id,
+            user_id,
+            name
+        })
+    };
+    central(|| async {
+        Project::query().delete().await?;
+        Project::insert([
+            project(1, "Alpha"),
+            project(1, "Beta"),
+            project(2, "Gamma"),
+            project(3, "Delta"),
+        ])
+        .await
+    })
+    .await
+    .map(drop)
+}

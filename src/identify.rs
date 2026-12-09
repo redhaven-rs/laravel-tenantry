@@ -276,9 +276,10 @@ impl FromStr for CentralDomains {
                 port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<NonZeroU16>().is_ok()
             };
 
-            match is_a_host && port.is_none_or(is_a_port) {
-                true => Ok(host),
-                false => Err(format!("`{entry}` isn't a host, or a host and a port")),
+            if is_a_host && port.is_none_or(is_a_port) {
+                Ok(host)
+            } else {
+                Err(format!("`{entry}` isn't a host, or a host and a port"))
             }
         };
         let entries = domains.split(',').map(str::trim);
@@ -287,9 +288,10 @@ impl FromStr for CentralDomains {
             .map(domain)
             .collect::<Result<_, _>>()?;
 
-        match domains.is_empty() {
-            true => Err("it names no host".to_owned()),
-            false => Ok(Self(domains)),
+        if domains.is_empty() {
+            Err("it names no host".to_owned())
+        } else {
+            Ok(Self(domains))
         }
     }
 }
@@ -370,9 +372,7 @@ const OWNER: &str = "_tenant";
 #[middleware]
 pub(crate) async fn keep_sessions_apart(request: Request, next: Next) -> laravel::Result<Response> {
     if let Ok(session) = request.session() {
-        let owner = tenant::current()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
+        let owner = tenant::current().map_or_default(|id| id.to_string());
         let stamp = session.get::<String>(OWNER);
 
         if stamp.as_deref() != Some(owner.as_str()) {

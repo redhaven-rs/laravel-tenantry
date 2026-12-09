@@ -1,0 +1,17 @@
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "laravel::task::spawn", reason = "the task loses the tenant. Use `laravel_tenantry::spawn`, which carries it" },
+    { path = "laravel::task::background", reason = "the task loses the tenant. Use `laravel_tenantry::spawn`, which carries it" },
+    { path = "tokio::task::spawn", reason = "the task loses the tenant. Use `laravel_tenantry::spawn`, which carries it" },
+    { path = "tokio::task::spawn_blocking", reason = "the thread loses the tenant. Read what it needs, such as `laravel_tenantry::id()`, before it starts" },
+    { path = "std::thread::spawn", reason = "the thread loses the tenant. Read what it needs, such as `laravel_tenantry::id()`, before it starts" },
+    { path = "tokio::sync::Mutex::lock", reason = "a process-wide lock deadlocks when a listener or migration inside it calls `migrate` or `tenants::create`. For the lock on building and migrating tenants, use `database::one_at_a_time`, which work inside it can take again" },
+]
+
+disallowed-types = [
+    { path = "laravel::db::sqlx::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Bind values with the query builder. Only `statement` in `src/database.rs` sends SQL text, for statements that take no values" },
+]

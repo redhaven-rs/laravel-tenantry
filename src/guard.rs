@@ -37,6 +37,7 @@ pub struct TenantTable {
 }
 
 impl TenantTable {
+    /// The tenant table `name`, with the tenant column `tenant_id` and the key `id`.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -108,7 +109,7 @@ impl Guard {
         let created = match query.driver {
             Driver::MySql => inserts()
                 .get(query.location)
-                .map(|&table| &self.tables[table]),
+                .and_then(|&table| self.tables.get(table)),
             _ => None,
         };
         let (violation, table) = match self.inspect(query.driver, &query.sql, created) {
@@ -293,7 +294,7 @@ impl<'a> Checker<'a> {
                 || self
                     .created
                     .is_some_and(|created| std::ptr::eq(created, table));
-            if !pinned(&table.column) && !(by_key && pinned(&table.key)) {
+            if !(pinned(&table.column) || (by_key && pinned(&table.key))) {
                 return ControlFlow::Break((Violation::Query, table));
             }
         }
@@ -390,9 +391,10 @@ fn refers(expr: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
             let table: Vec<&str> = source.name.0.iter().filter_map(part).collect();
             table.len() == source.name.0.len()
                 && table.len() >= qualifiers.len()
-                && table[table.len() - qualifiers.len()..]
+                && table
                     .iter()
-                    .zip(qualifiers)
+                    .rev()
+                    .zip(qualifiers.iter().rev())
                     .all(|(table, qualifier)| table.eq_ignore_ascii_case(&qualifier.value))
         }
     }
@@ -521,6 +523,16 @@ mod tests {
             (
                 Driver::Sqlite,
                 "select * from projects left join users on users.id = projects.user_id and projects.tenant_id = ?",
+            ),
+            // A column of another table doesn't narrow the rows of this one.
+            (
+                Driver::Sqlite,
+                "select * from projects, users where users.tenant_id = ?",
+            ),
+            // A table of the same name in another schema is another table.
+            (
+                Driver::Postgres,
+                r#"select * from "projects" where "other"."projects"."tenant_id" = $1"#,
             ),
             // The tenant condition is on one use of the table but not the other.
             (

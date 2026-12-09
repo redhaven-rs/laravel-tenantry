@@ -38,20 +38,37 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - name: SQLite
-        run: cargo test
+      - uses: taiki-e/install-action@v2
+        if: github.event_name == 'pull_request'
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - name: Checks, and the tests on SQLite
+        run: scripts/check
+      - name: Mutants on SQLite
+        if: github.event_name == 'pull_request'
+        run: scripts/mutants-in-diff
       - name: PostgreSQL
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
+      - name: Mutants on PostgreSQL
+        if: github.event_name == 'pull_request'
+        run: scripts/mutants-in-diff
+        env:
+          TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
       - name: MySQL
         run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
+      - name: Mutants on MySQL
+        if: github.event_name == 'pull_request'
+        run: scripts/mutants-in-diff
         env:
           TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
       # The framework's `refresh_database` fails with this setting on, which is MariaDB's default.
@@ -59,5 +76,10 @@ jobs:
         run: mysql -h 127.0.0.1 -P 3307 -uroot -psecret -e "SET GLOBAL innodb_snapshot_isolation = OFF"
       - name: MariaDB
         run: cargo test
+        env:
+          TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry
+      - name: Mutants on MariaDB
+        if: github.event_name == 'pull_request'
+        run: scripts/mutants-in-diff --last
         env:
           TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry

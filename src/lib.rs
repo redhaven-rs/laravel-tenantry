@@ -16,6 +16,22 @@
 //! [`TenantryServiceProvider::identify`] finds the tenant of each request, and [`tenants`] holds the
 //! tenants that the application knows.
 
+#![warn(
+    missing_docs,
+    unreachable_pub,
+    clippy::allow_attributes,
+    clippy::dbg_macro,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unwrap_used
+)]
+
 mod commands;
 mod database;
 mod guard;
@@ -88,6 +104,8 @@ struct Tenancy {
 }
 
 impl TenantryServiceProvider {
+    /// A provider with no tenant tables, no tenant database, and no resolvers. Its methods add
+    /// them.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -265,19 +283,23 @@ fn keep_central(config: &mut Config) {
     use laravel::config::queue::{ConnectionConfig as Queue, FailedJobs};
     use laravel::config::workflow::StoreConfig as Store;
 
-    let central = || config.database.default.clone();
+    let central_connection = || config.database.default.clone();
     for queue in config.queue.connections.values_mut() {
         if let Queue::Database(queue) = queue {
-            queue.connection.get_or_insert_with(central);
+            queue.connection.get_or_insert_with(central_connection);
         }
     }
     if let FailedJobs::Database(failed) = &mut config.queue.failed {
-        failed.connection.get_or_insert_with(central);
+        failed.connection.get_or_insert_with(central_connection);
     }
-    config.queue.batches.connection.get_or_insert_with(central);
+    config
+        .queue
+        .batches
+        .connection
+        .get_or_insert_with(central_connection);
     for store in config.workflow.stores.values_mut() {
         if let Store::Database(store) = store {
-            store.connection.get_or_insert_with(central);
+            store.connection.get_or_insert_with(central_connection);
         }
     }
 }
@@ -290,7 +312,10 @@ pub enum Error {
     NoTenant,
     /// [`id`] asked for a type that the tenant's ID isn't.
     #[error("the tenant ID `{id}` isn't of the requested type")]
-    MismatchedId { id: String },
+    MismatchedId {
+        /// The tenant's ID.
+        id: String,
+    },
     /// A tenant ID can't name a database. The message leaves the ID out, because it can come from
     /// outside the application.
     #[error("a tenant ID has 1 to 63 letters, digits, `-`, or `_`")]
@@ -298,7 +323,10 @@ pub enum Error {
     /// No tenant has this ID.
     #[error("the tenant `{id}` doesn't exist")]
     #[status(404)]
-    UnknownTenant { id: String },
+    UnknownTenant {
+        /// The ID that names no tenant.
+        id: String,
+    },
     /// A request names a tenant that doesn't exist. The message leaves the name out, because it
     /// comes from outside the application.
     #[error("the request is for a tenant that doesn't exist")]
@@ -316,7 +344,10 @@ pub enum Error {
     /// [`tenants::create`] got the ID of a tenant that exists.
     #[error("the tenant `{id}` already exists")]
     #[status(409)]
-    TenantExists { id: String },
+    TenantExists {
+        /// The ID of the tenant that exists.
+        id: String,
+    },
     /// [`tenants::create`] or [`tenants::add_domain`] got text that can't be the host of a
     /// request, such as a domain with a port or a space.
     #[error(
@@ -324,20 +355,32 @@ pub enum Error {
          with a `.` between them, and 253 characters at most"
     )]
     #[status(422)]
-    InvalidDomain { domain: String },
+    InvalidDomain {
+        /// The text that isn't a host name.
+        domain: String,
+    },
     /// [`tenants::create`] or [`tenants::add_domain`] got a central domain, which serves the
     /// application itself.
     #[error("the domain `{domain}` is a central domain, so it can't serve a tenant")]
     #[status(409)]
-    CentralDomain { domain: String },
+    CentralDomain {
+        /// The central domain.
+        domain: String,
+    },
     /// [`tenants::remove_domain`] got a domain that doesn't serve the tenant.
     #[error("the domain `{domain}` doesn't serve the tenant")]
     #[status(404)]
-    UnknownDomain { domain: String },
+    UnknownDomain {
+        /// The domain that doesn't serve the tenant.
+        domain: String,
+    },
     /// [`tenants::create`] or [`tenants::add_domain`] got a domain that serves a tenant.
     #[error("the domain `{domain}` already serves a tenant")]
     #[status(409)]
-    DomainTaken { domain: String },
+    DomainTaken {
+        /// The domain that already serves a tenant.
+        domain: String,
+    },
     /// Tenantry reads and replaces the database name in a connection's URL, and the connection
     /// isn't a URL that names a database.
     #[error(
@@ -365,14 +408,21 @@ pub enum Error {
         "the database name `{database}` is longer than the server's limit of {limit}; \
          use a shorter tenant ID or a shorter `TENANT_DATABASE_PREFIX`"
     )]
-    LongDatabaseName { database: String, limit: usize },
+    LongDatabaseName {
+        /// The name that is too long.
+        database: String,
+        /// The length of the longest name that the server keeps.
+        limit: usize,
+    },
     /// A statement used a tenant table outside both [`run`] and [`central`].
     #[error(
         "the statement at {location} uses the tenant table `{table}`, but no tenant is active; run it in \
          `laravel_tenantry::run`, or in `laravel_tenantry::central`"
     )]
     Outside {
+        /// The tenant table.
         table: String,
+        /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
     /// A read, update, or delete of a tenant table had no condition on its tenant column.
@@ -381,15 +431,21 @@ pub enum Error {
          `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
     )]
     Unscoped {
+        /// The tenant table.
         table: String,
+        /// The tenant column of the table.
         column: String,
+        /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
     /// An insert into a tenant table didn't set its tenant column.
     #[error("the insert at {location} into the tenant table `{table}` sets no `{column}`")]
     UnscopedInsert {
+        /// The tenant table.
         table: String,
+        /// The tenant column of the table.
         column: String,
+        /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
     /// A statement on a tenant table can't be checked for a tenant, such as a `truncate`.
@@ -398,7 +454,9 @@ pub enum Error {
          `laravel_tenantry::central`"
     )]
     Unchecked {
+        /// The tenant table.
         table: String,
+        /// The place in the application's code that ran the statement.
         location: &'static Location<'static>,
     },
 }

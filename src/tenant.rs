@@ -95,6 +95,10 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
+    #[expect(
+        clippy::panic,
+        reason = "documented under `# Panics`: `run` returns the output of the work, not a `Result`"
+    )]
     let id = Id::new(&tenant.to_string()).unwrap_or_else(|error| panic!("{error}"));
 
     run_as(id, None, work).await
@@ -151,6 +155,10 @@ where
 struct Leaving(Option<Id>);
 
 impl Drop for Leaving {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "each task enters the tenant itself, through `enter`"
+    )]
     fn drop(&mut self) {
         let in_the_application =
             Context::current().is_some() && tokio::runtime::Handle::try_current().is_ok();
@@ -200,7 +208,7 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    enter(Scope::Central, database::central(), work).await
+    enter(Scope::Central, database::central_connection(), work).await
 }
 
 /// Runs `work` in `scope`, with `connection` as the default connection.
@@ -222,6 +230,10 @@ where
 /// Spawns `work` as a task that runs as the same tenant, or in the same [`central`] work, as the
 /// code that calls it. [`laravel::task::spawn`] alone keeps the database connection, but not the
 /// tenant.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the spawn that carries the tenant"
+)]
 pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -353,6 +365,10 @@ pub fn channel(name: impl AsRef<str>) -> String {
 /// }
 /// ```
 #[must_use]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the public API takes a tenant ID by value, as `run` does"
+)]
 pub fn is(tenant: impl ToString) -> bool {
     current().is_ok_and(|id| id.as_str() == tenant.to_string())
 }
