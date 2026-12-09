@@ -140,8 +140,8 @@ impl Seed {
         let mut outcome = Outcome::default();
         for tenant in tenants {
             let seed = || seeders::run((seeder.run)(), BTreeSet::new(), None);
-            let seeded = registry::run(tenant.clone(), seed).await.flatten();
-            outcome.show(console, &tenant, seeded.map(|_| "seeded.".to_owned()));
+            let ran = registry::run(tenant.clone(), seed).await.flatten();
+            outcome.show(console, &tenant, ran.map(|_| "seeded.".to_owned()));
         }
         Ok(outcome.exit_code(console))
     }

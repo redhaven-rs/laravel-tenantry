@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig, Host, Source};
-use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, Driver, Migrations};
 use laravel_database::db::migrations::Migrator;
 use laravel_database::db::migrations::database::drop_all;
@@ -47,6 +46,10 @@ tokio::task_local! {
 }
 
 /// Runs `work` while no other work of this process builds or migrates a tenant.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the lock; `HOLDS_THE_LOCK` lets work inside it take it again"
+)]
 pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
     // Work that this work awaits would wait for itself.
     if HOLDS_THE_LOCK.try_with(|()| ()).is_ok() {
@@ -68,20 +71,17 @@ async fn in_one_process<T>(
     let session = db::manager().connect(session)?;
     let done = async {
         let mut held = session.begin().await?;
-        match session.driver() {
+        if session.driver() == Driver::Postgres {
             // This lock ends with the transaction.
-            Driver::Postgres => {
-                let lock = "SELECT pg_advisory_xact_lock(8387231245791425145)";
-                held.query(lock).statement().await?;
-            }
+            let lock = "SELECT pg_advisory_xact_lock(8387231245791425145)";
+            held.query(lock).statement().await?;
+        } else {
             // This lock ends with the session. MariaDB has no endless wait.
-            _ => {
-                let lock =
-                    "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(DATABASE())), 86400) AS CHAR)";
-                let locked = held.query(lock).scalar::<String>().await?;
-                if locked.as_deref() != Some("1") {
-                    return Err(Error::MigrationLock.into());
-                }
+            let lock =
+                "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(DATABASE())), 86400) AS CHAR)";
+            let locked = held.query(lock).scalar::<String>().await?;
+            if locked.as_deref() != Some("1") {
+                return Err(Error::MigrationLock.into());
             }
         }
 
@@ -96,11 +96,11 @@ async fn in_one_process<T>(
 /// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
 /// database of their own.
 pub(crate) fn connection(id: &Id) -> Option<String> {
-    central().map(|_| format!("tenant_{id}"))
+    central_connection().map(|_| format!("tenant_{id}"))
 }
 
 /// The name of the application's own connection, when tenants have a database of their own.
-pub(crate) fn central() -> Option<String> {
+pub(crate) fn central_connection() -> Option<String> {
     let config = laravel::config();
     config.get::<Tenancy>()?.database.as_ref()?;
 
@@ -290,7 +290,7 @@ fn path_of(location: &str) -> Option<usize> {
 /// calls it gets an error, because one tenant's migrations run at a time.
 pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
     let id = Id::new(&tenant.to_string())?;
-    if central().is_none() {
+    if central_connection().is_none() {
         return Err(Error::NoTenantDatabase.into());
     }
     // Only a tenant in the `tenants` table gets a database. The work that builds a tenant runs as
@@ -414,7 +414,7 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
 /// hold a connection to the file, and a new file would leave them on the old one. So the file
 /// stays, and its tables are dropped.
 pub(crate) async fn destroy(id: &Id, tenant: &Tenant) -> laravel::Result<()> {
-    if central().is_none() {
+    if central_connection().is_none() {
         return Ok(());
     }
     let name = register(id, Some(tenant)).await?;
@@ -488,7 +488,13 @@ fn quote(connection: &AnyConnection, database: &str) -> String {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one place that sends SQL text; its callers quote each name in it"
+)]
 async fn statement(connection: &AnyConnection, sql: String) -> laravel::Result<()> {
+    use laravel::db::sqlx::AssertSqlSafe;
+
     connection
         .query(AssertSqlSafe(sql))
         .statement()

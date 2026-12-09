@@ -76,6 +76,10 @@ async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> lar
 }
 
 #[laravel::test(app = create)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test checks what a task without `laravel_tenantry::spawn` keeps"
+)]
 async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel::Result<()> {
     let connection =
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
@@ -178,7 +182,7 @@ fn with_a_connection_for_failed_jobs() -> Application {
 }
 
 #[laravel::test(app = with_a_connection_for_failed_jobs)]
-async fn jobs_and_workflow_runs_stay_in_the_central_database(_app: Application) {
+fn jobs_and_workflow_runs_stay_in_the_central_database(_app: Application) {
     let connections = infrastructure_connections();
 
     assert!(connections.len() > 3, "{connections:?}");
@@ -189,6 +193,6 @@ async fn jobs_and_workflow_runs_stay_in_the_central_database(_app: Application) 
 }
 
 #[laravel::test(app = common::create)]
-async fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Application) {
+fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Application) {
     assert!(infrastructure_connections().iter().all(Option::is_none));
 }

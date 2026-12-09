@@ -376,7 +376,7 @@ fn with_an_app_url() -> Application {
 }
 
 #[laravel::test(app = with_an_app_url)]
-async fn a_url_is_on_the_first_domain_of_the_tenant(_app: Application) {
+fn a_url_is_on_the_first_domain_of_the_tenant(_app: Application) {
     let tenant = |domains: &[&str]| Tenant {
         id: "acme".to_owned(),
         data: json!({}),

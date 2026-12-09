@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 use common::{Note, Project, assert_stopped};
 use laravel::config::database::ConnectionConfig;
+#[expect(
+    clippy::disallowed_types,
+    reason = "the tests create and drop databases by hand, as a person does"
+)]
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, Driver, values};
 use laravel::foundation::ApplicationBuilder;
@@ -207,14 +211,14 @@ impl Deployment {
 
         Ok(())
     }
+}
 
-    /// A second set of connections to the database of tenant `id`, as another process of the
-    /// application has.
-    fn another_process(&self, id: &str) -> laravel::Result<AnyConnection> {
-        let connection = db::manager().connection(&format!("tenant_{id}"))?;
+/// A second set of connections to the database of tenant `id`, as another process of the
+/// application has.
+fn another_process(id: &str) -> laravel::Result<AnyConnection> {
+    let connection = db::manager().connection(&format!("tenant_{id}"))?;
 
-        db::manager().connect(connection.configuration().clone())
-    }
+    db::manager().connect(connection.configuration().clone())
 }
 
 /// `database` as the server reads a name. A UUID has `-` in it.
@@ -230,6 +234,10 @@ async fn notes() -> laravel::Result<u64> {
 }
 
 /// Runs each piece of work at the same moment, each in a task of its own.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each piece of work enters its tenant, or `central`, itself"
+)]
 async fn together<T, W>(work: impl IntoIterator<Item = W>) -> Vec<T>
 where
     W: Future<Output = T> + Send + 'static,
@@ -250,7 +258,7 @@ async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::R
     let test = async |_| {
         tenants::create().id("acme").await?;
         run("acme", || create!(Note { body: "old" })).await?;
-        let other = deployment.another_process("acme")?;
+        let other = another_process("acme")?;
         let read = || other.query("SELECT count(*) FROM notes").scalar::<i64>();
         assert_eq!(read().await?, Some(1));
 
@@ -328,17 +336,16 @@ async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i
         return Ok(None);
     };
     let database = format!("{}{id}", deployment.prefix());
-    let sessions = match server.driver() {
-        Driver::Postgres => {
-            db::query!(
-                &server,
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = {database}"
-            )
-        }
-        _ => db::query!(
+    let sessions = if server.driver() == Driver::Postgres {
+        db::query!(
+            &server,
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = {database}"
+        )
+    } else {
+        db::query!(
             &server,
             "SELECT count(*) FROM information_schema.processlist WHERE db = {database}"
-        ),
+        )
     };
     let sessions = sessions.scalar::<i64>().await?;
     server.close().await;
@@ -375,7 +382,7 @@ async fn an_unused_connection_to_a_tenants_database_closes() -> laravel::Result<
 }
 
 /// Stops statements of the application before they reach the database, as a database that is
-/// away does. It doesn't stop a commit, or a statement that the framework sends through SQLx.
+/// away does. It doesn't stop a commit, or a statement that the framework sends through `SQLx`.
 #[derive(Default)]
 struct Faults {
     sent: AtomicUsize,
@@ -654,6 +661,7 @@ const WORKERS: u64 = 16;
 
 /// Sends requests for each tenant at the same moment, and checks that each answer is the
 /// tenant's own. Returns how many records each tenant made.
+#[expect(clippy::cast_possible_truncation, reason = "`TENANTS` is 6")]
 async fn load(app: &Application) -> Vec<u64> {
     let end = Instant::now() + load_time();
     let workers = (0..WORKERS).map(|worker| {
@@ -742,6 +750,10 @@ async fn requests_for_many_tenants_at_the_same_moment_stay_in_their_own_database
         }
 
         // Other tenants come and go during the load.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the task creates and deletes tenants, which is central work"
+        )]
         let churn = laravel::task::spawn({
             let app = app.clone();
             async move {

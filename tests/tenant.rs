@@ -18,6 +18,10 @@ async fn ours() -> laravel::Result<Vec<String>> {
 }
 
 #[laravel::test(app = common::create)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test checks what a task without `laravel_tenantry::spawn` keeps"
+)]
 async fn id_returns_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
     assert_eq!(run(7, || async { id::<i64>() }).await?, 7);
     assert_eq!(run("acme", || async { id::<String>() }).await?, "acme");
@@ -281,6 +285,10 @@ async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application
 }
 
 #[laravel::test(app = with_listeners)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the task holds a `run` that panics, so the test needs no tenant around it"
+)]
 async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application) {
     {
         let mut dropped = std::pin::pin!(run("dropped", std::future::pending::<()>));
@@ -495,7 +503,7 @@ async fn run_panics_on_an_id_that_cannot_name_a_database(_app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn run_and_central_add_little_to_the_size_of_a_future(_app: Application) {
+fn run_and_central_add_little_to_the_size_of_a_future(_app: Application) {
     let plain = size_of_val(&ours());
 
     assert!(size_of_val(&run(1, ours)) < plain, "run");
