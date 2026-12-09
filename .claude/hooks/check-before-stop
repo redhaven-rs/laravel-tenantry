@@ -8,6 +8,10 @@ if [ "$(jq -r '.stop_hook_active // false' <<<"$input")" = true ]; then
   exit 0
 fi
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
+if grep -rqF 'changed by cargo-mutants' src; then
+  # cargo-mutants is testing a mutant in place, and puts the code back after it.
+  exit 0
+fi
 
 paths=(src tests database build.rs Cargo.toml clippy.toml scripts)
 changed=$(git status --porcelain -- "${paths[@]}")

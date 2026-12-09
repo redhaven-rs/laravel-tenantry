@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Tests the mutants in the lines that differ from main, on the database of
+# `TENANTRY_TEST_DATABASE`. A run skips each mutant that an earlier run caught, on any database.
+# With `--last`, the script fails on a mutant that no run caught. The other arguments go to
+# cargo-mutants, such as `--shard 3/8`. `MUTANTS_BASE` names a commit to differ from instead of main.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+last=false
+if [ "${1:-}" = --last ]; then
+  last=true
+  shift
+fi
+
+out="${RUNNER_TEMP:-target}/mutants"
+base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
+diff=$(git diff "$base" -- src)
+if [ "$diff" != "$(cat "$out/changed.diff" 2>/dev/null)" ]; then
+  rm -rf "$out"
+  mkdir -p "$out"
+  if [ -n "$diff" ]; then printf '%s\n' "$diff" >"$out/changed.diff"; else : >"$out/changed.diff"; fi
+fi
+
+# In CI, the tree is a throwaway copy. Elsewhere, cargo-mutants copies it first.
+in_place=()
+if [ -n "${CI:-}" ]; then in_place=(--in-place); fi
+
+status=0
+cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" \
+  "${in_place[@]}" --baseline skip --timeout 300 "$@" || status=$?
+
+case "$status" in
+  # 3: a mutant made the tests hang, so they caught it.
+  0 | 3) exit 0 ;;
+  2)
+    if [ "$last" = false ]; then exit 0; fi
+    echo
+    echo "No test, on any database, fails when these lines change as shown:"
+    cat "$out/mutants.out/missed.txt"
+    echo "Add a test that fails for each one."
+    exit 2
+    ;;
+  *) exit "$status" ;;
+esac

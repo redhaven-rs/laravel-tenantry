@@ -524,6 +524,16 @@ mod tests {
                 Driver::Sqlite,
                 "select * from projects left join users on users.id = projects.user_id and projects.tenant_id = ?",
             ),
+            // A column of another table doesn't narrow the rows of this one.
+            (
+                Driver::Sqlite,
+                "select * from projects, users where users.tenant_id = ?",
+            ),
+            // A table of the same name in another schema is another table.
+            (
+                Driver::Postgres,
+                r#"select * from "projects" where "other"."projects"."tenant_id" = $1"#,
+            ),
             // The tenant condition is on one use of the table but not the other.
             (
                 Driver::Sqlite,
