@@ -1,0 +1,17 @@
+# laravel-tenantry
+
+Run `scripts/check` before you finish a change. It runs what CI runs on SQLite. CI also runs the tests on PostgreSQL, MySQL, and MariaDB. To run them on one of those, set `TENANTRY_TEST_DATABASE` to its URL, as `.github/workflows/tests.yml` does.
+
+## Rules are checks
+
+Each rule of this crate is a check, and each failure names its fix:
+
+- `clippy.toml`: the functions and types that the crate replaces, such as a spawn that loses the tenant.
+- The top of `src/lib.rs`: the lints for the library alone.
+- `tests/architecture.rs`: which module uses which, and which modules use each framework surface.
+
+When a review corrects the same mistake twice, add a check instead of a line in this file. Take the first that fits: a type that makes the mistake impossible, a `clippy.toml` entry, a lint, a rule in `tests/architecture.rs`, a behaviour test. Write its message for the next agent, and name the fix in it.
+
+## Docs
+
+Write doc comments like the ones around them: short sentences, one fact each, in the crate's own words: tenant, central, tenant table, resolver.

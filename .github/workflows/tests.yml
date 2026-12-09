@@ -42,10 +42,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - name: SQLite
-        run: cargo test
+      - name: Checks, and the tests on SQLite
+        run: scripts/check
       - name: PostgreSQL
         run: cargo test
         env:
