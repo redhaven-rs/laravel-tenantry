@@ -399,11 +399,12 @@ impl Drop for Unbuilt {
     }
 }
 
-/// Writes the rows of `tenant`.
+/// Writes the rows of `tenant`. The keys of the tables refuse an ID or a domain in use.
 async fn write(tenant: &Tenant) -> laravel::Result<()> {
     let written = central(|| {
         db::transaction(async |_| {
-            free(tenant).await?;
+            // SQLite has no row lock. There, a transaction that reads before it writes fails when
+            // another transaction writes. So this one writes first, and that locks the file.
             db::table("tenants")
                 .insert(values! { id: &tenant.id, data: &tenant.data })
                 .await?;
@@ -419,14 +420,11 @@ async fn write(tenant: &Tenant) -> laravel::Result<()> {
     })
     .await;
 
-    match written {
-        // Another create can write the same tenant or domain between the check and the insert.
-        Err(error) if db::is_unique_violation(&error) => {
-            central(|| free(tenant)).await?;
-            Err(error)
-        }
-        written => written,
+    if written.is_err() {
+        // Names the ID or the domain in use, which another create can have written a moment ago.
+        central(|| free(tenant)).await?;
     }
+    written
 }
 
 /// Returns an error when the ID of `tenant`, or one of its domains, is in use.
