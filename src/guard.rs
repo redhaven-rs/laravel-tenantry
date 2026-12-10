@@ -480,6 +480,11 @@ mod tests {
                 Driver::Sqlite,
                 "select * from users where exists (select * from projects where projects.user_id = users.id and projects.tenant_id = ?)",
             ),
+            // A subquery in `from` is checked as a query of its own.
+            (
+                Driver::Sqlite,
+                "select * from (select * from projects where tenant_id = ?) as ours",
+            ),
         ] {
             assert!(!stopped(driver, sql), "{sql}");
         }
@@ -528,6 +533,17 @@ mod tests {
             (
                 Driver::Sqlite,
                 "select * from projects, users where users.tenant_id = ?",
+            ),
+            // The guard doesn't read the columns of a subquery, so an unqualified column might be
+            // one of them.
+            (
+                Driver::Sqlite,
+                "select * from projects, (select 1) as one where tenant_id = ?",
+            ),
+            // A table in parentheses is still a source of the query.
+            (
+                Driver::Sqlite,
+                "select * from (projects inner join users on users.id = projects.user_id)",
             ),
             // A table of the same name in another schema is another table.
             (

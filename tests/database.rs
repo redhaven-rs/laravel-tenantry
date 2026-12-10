@@ -2,7 +2,7 @@ mod common;
 
 use std::future::IntoFuture;
 
-use common::{Note, assert_stopped, with_databases as create};
+use common::{Note, assert_stopped, statements, with_databases as create};
 use laravel::db::{self, Driver};
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -24,6 +24,40 @@ async fn migrate_runs_the_pending_migrations_of_a_tenant(_app: Application) -> l
     assert_eq!(run("acme", bodies).await?, [""; 0]);
     assert!(run("globex", bodies).await.is_err());
     assert!(bodies().await.is_err());
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn work_as_a_tenant_migrates_only_a_tenant_that_exists(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id("acme").await?;
+    // A process that didn't create the tenant reads its row when work enters it.
+    db::manager().remove_connection("tenant_acme");
+
+    assert_stopped!(
+        Error::UnknownTenant { .. },
+        [run("acme", || migrate("globex"))]
+    );
+    assert!(db::manager().connection("tenant_globex").is_err());
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn work_reads_the_row_of_its_tenant_once_to_reach_its_database(
+    _app: Application,
+) -> laravel::Result<()> {
+    let connection =
+        || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
+    tenants::create().id("acme").await?;
+    // A process that didn't create the tenant has no connection to its database.
+    db::manager().remove_connection("tenant_acme");
+
+    assert_eq!(run("acme", connection).await?, "tenant_acme");
+    let statements = statements();
+    assert_eq!(run("acme", connection).await?, "tenant_acme");
+    // The connection stays, so the second work sends nothing to the central database.
+    assert_eq!(*statements.lock().unwrap(), [""; 0]);
     Ok(())
 }
 
@@ -131,12 +165,33 @@ async fn a_test_has_its_own_copy_of_each_tenants_database(
 async fn a_database_name_that_the_server_cannot_hold_stops_the_create(
     _app: Application,
 ) -> laravel::Result<()> {
-    // A SQLite file has no such limit.
-    if db::default_connection()?.driver() == Driver::Sqlite {
-        return Ok(());
-    }
-    let long = "a".repeat(63);
+    // PostgreSQL holds a name of 63 bytes, and MySQL and MariaDB a name of 64 characters. A SQLite
+    // file has no such limit.
+    let (name, limit) = match db::default_connection()?.driver() {
+        Driver::Postgres => ("SELECT current_database()::text", 63),
+        Driver::MySql | Driver::MariaDb => ("SELECT CAST(DATABASE() AS CHAR)", 64),
+        Driver::Sqlite => return Ok(()),
+    };
+    let database = || async {
+        db::default_connection()?
+            .query(name)
+            .scalar::<String>()
+            .await
+    };
+    tenants::create().id("a").await?;
+    let named = run("a", database)
+        .await?
+        .expect("the tenant has a database");
+    // The rest of a name is the prefix, and the part that numbers the test's copy.
+    let rest = named.len() - 1;
 
+    let longest = "b".repeat(limit - rest);
+    tenants::create().id(&longest).await?;
+    assert_eq!(
+        run(&longest, database).await?.map(|name| name.len()),
+        Some(limit)
+    );
+    let long = "c".repeat(limit - rest + 1);
     assert_stopped!(
         Error::LongDatabaseName { .. },
         [tenants::create().id(&long)]

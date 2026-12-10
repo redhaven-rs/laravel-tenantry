@@ -1,8 +1,10 @@
 mod common;
 
+use laravel::cookie::EncryptCookies;
 use laravel::http::Request;
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
+use laravel::session::StartSession;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
     Resolver, Tenant, TenantryServiceProvider, by, id, require_central, require_tenant, tenant,
@@ -51,6 +53,16 @@ fn api(route: &mut Router) {
     route.get("/whoami", whoami);
 }
 
+/// Routes that keep a session without Tenantry, as the application did before it had Tenantry.
+fn before_tenantry(route: &mut Router) {
+    let session = route
+        .middleware(EncryptCookies::default())
+        .middleware(StartSession);
+    session.group(|route| {
+        route.get("/before-tenantry/remember", remember);
+    });
+}
+
 /// An application that identifies tenants with `provider`, and has the tenants `acme` and `7`.
 fn app(provider: TenantryServiceProvider) -> Application {
     common::configure()
@@ -62,7 +74,7 @@ fn app(provider: TenantryServiceProvider) -> Application {
             providers.add(provider);
         })
         .with_routing(|routing, _| {
-            routing.web(web).api(api);
+            routing.web(web).api(api).routes(before_tenantry);
         })
         .refresh_database()
         .seed(async || {
@@ -170,6 +182,7 @@ fn a_central_domain_is_a_host_or_a_host_and_a_port() {
     for domains in [
         "app.test",
         "app.test:8000, [::1]:8000",
+        "[::1]",
         "127.0.0.1,app.test.",
     ] {
         assert!(boots(domains), "`{domains}` stops the boot");
@@ -290,6 +303,25 @@ async fn request_data_names_its_tenant(app: Application) {
         .assert_dont_see("evil.invalid");
 }
 
+/// Text that can't be a tenant ID names no tenant, so it reaches no database.
+#[laravel::test(app = by_request_data)]
+async fn text_that_cannot_be_a_tenant_id_needs_no_query(app: Application) {
+    let statements = common::statements();
+
+    let long = "a".repeat(64);
+    for text in ["a%20b", "%00", "x%3Fhost%3Devil.invalid", &long] {
+        let url = format!("/api/whoami?tenant={text}");
+        app.get(&url).await.assert_not_found();
+    }
+    assert_eq!(*statements.lock().unwrap(), Vec::<String>::new());
+
+    // A tenant ID that names no tenant needs the query.
+    app.get("/api/whoami?tenant=nobody")
+        .await
+        .assert_not_found();
+    assert_ne!(*statements.lock().unwrap(), Vec::<String>::new());
+}
+
 /// The first resolver that finds a tenant wins.
 fn by_origin_then_query() -> Application {
     let provider = TenantryServiceProvider::new()
@@ -316,6 +348,33 @@ async fn resolvers_run_in_order(app: Application) {
         .await
         .assert_ok()
         .assert_see("central");
+}
+
+/// In the `production` environment, the framework serves the host of `APP_URL` and its
+/// subdomains only.
+fn by_header_in_production() -> Application {
+    common::configure()
+        .with_env("APP_ENV", "production")
+        .with_env("APP_URL", "https://app.test")
+        .with_providers(|providers| {
+            providers.add(TenantryServiceProvider::new().identify(by::header("X-Tenant")));
+        })
+        .with_routing(|routing, _| {
+            routing.api(api);
+        })
+        .create()
+}
+
+/// Only a resolver that reads the host makes the application trust every host.
+#[laravel::test(app = by_header_in_production)]
+async fn a_resolver_that_reads_no_host_trusts_no_other_host(app: Application) {
+    app.get("https://app.test/api/whoami")
+        .await
+        .assert_ok()
+        .assert_see("central");
+    app.get("https://acme.example.com/api/whoami")
+        .await
+        .assert_status(400);
 }
 
 struct ByApiKey;
@@ -368,6 +427,15 @@ async fn a_session_stays_with_its_tenant(app: Application) {
         .await
         .assert_ok()
         .assert_see("nothing");
+}
+
+/// A session from before Tenantry has no owner, so it can be another tenant's.
+#[laravel::test(app = by_request_data)]
+async fn a_session_without_an_owner_starts_again_empty(app: Application) {
+    let older = app.get("/before-tenantry/remember").await;
+
+    let recall = app.get("/recall?tenant=acme").with_cookies_from(&older);
+    recall.await.assert_ok().assert_see("nothing");
 }
 
 /// Without `CENTRAL_DOMAINS`, the host of `APP_URL` is the central domain.

@@ -38,6 +38,25 @@ async fn a_token_logs_in_one_user_of_its_tenant_once(_app: Application) -> larav
 }
 
 #[laravel::test(app = app)]
+async fn a_token_logs_in_once_when_two_requests_trade_it_at_once(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants().await?;
+    let token = impersonation::start("acme", 5, "/").await?;
+
+    let finish = || run("acme", || impersonation::finish(&token));
+    let (one, two) = tokio::join!(finish(), finish());
+
+    let stopped: Vec<_> = [one, two].into_iter().filter_map(Result::err).collect();
+    assert_eq!(stopped.len(), 1);
+    assert!(matches!(
+        stopped[0].downcast_ref(),
+        Some(Error::InvalidImpersonation)
+    ));
+    Ok(())
+}
+
+#[laravel::test(app = app)]
 async fn a_token_does_not_work_on_another_tenant(_app: Application) -> laravel::Result<()> {
     tenants().await?;
     let token = impersonation::start("acme", 5, "/").await?;
