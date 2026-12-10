@@ -41,12 +41,18 @@ if [ -n "${CI:-}" ]; then in_place=(--in-place); fi
 # and keeps to them.
 only=()
 if [ -n "$shard" ]; then
-  names=$(cargo mutants --list --in-diff "$out/changed.diff" --shard "$shard" "${args[@]}")
+  list=(cargo mutants --list --colors never --in-diff "$out/changed.diff" "${args[@]}")
+  names=$("${list[@]}" --shard "$shard" | sort)
   if [ -z "$names" ]; then
     echo "Shard $shard has no mutants."
     exit 0
   fi
   only=(--re "^($(printf '%s\n' "$names" | sed -E 's/[][\.*+?(){}^$|]/\\&/g' | paste -sd '|'))\$")
+  # A name that the pattern doesn't match would drop its mutant without a word.
+  if [ "$("${list[@]}" "${only[@]}" | sort)" != "$names" ]; then
+    echo "The pattern of shard $shard doesn't pick the shard's mutants. Fix it in $0." >&2
+    exit 1
+  fi
 fi
 
 status=0
