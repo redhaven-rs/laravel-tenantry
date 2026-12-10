@@ -316,6 +316,25 @@ async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application
     }
 }
 
+#[laravel::test(app = with_listeners)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test drops the work in a task outside the application"
+)]
+async fn work_dropped_outside_the_application_dispatches_nothing(_app: Application) {
+    let mut work = Box::pin(run("abandoned", std::future::pending::<()>));
+    std::future::poll_fn(|context| {
+        let _ = work.as_mut().poll(context);
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    // A task from `tokio::spawn` has no application, so the work has no listeners there.
+    let dropped = tokio::spawn(async move { drop(work) });
+    assert!(dropped.await.is_ok());
+    assert_eq!(heard(&["abandoned"]), ["entered abandoned as abandoned"]);
+}
+
 fn with_listeners_and_databases() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
     listening(common::configure())
