@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Project, User, assert_stopped, names, project, seed, statements};
+use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::model::{create, model, row, update};
 use laravel::testing::prelude::*;
@@ -167,6 +168,41 @@ async fn a_new_model_is_the_only_row_that_is_read_by_its_key(
         });
         Project::insert([epsilon]).await?;
         assert_stopped!(Error::Unscoped { .. }, [Project::find(gamma)]);
+        Ok(())
+    })
+    .await
+}
+
+/// After an insert on MySQL, the place in the code that inserted can read the new row by its key.
+/// An insert on another database returns its row, so it lets no read through.
+#[laravel::test(app = common::create)]
+async fn only_an_insert_on_mysql_lets_a_read_by_the_key_through(
+    _app: Application,
+) -> laravel::Result<()> {
+    let manager = db::manager();
+    manager.add_connection("sqlite", ConnectionConfig::new("sqlite::memory:"));
+    // The guard stops a statement before it reaches the database, so this MySQL needs no server.
+    manager.add_connection(
+        "mysql",
+        ConnectionConfig::new("mysql://root@127.0.0.1:1/none"),
+    );
+    // Each statement comes from this one place in the code.
+    let send = |connection: &str, sql: &'static str| {
+        let connection = db::manager().connection(connection);
+        async move { connection?.query(sql).statement().await.map(drop) }
+    };
+
+    run(1, || async {
+        send(
+            "sqlite",
+            "create table projects (id integer primary key, tenant_id integer)",
+        )
+        .await?;
+        send("sqlite", "insert into projects (tenant_id) values (1)").await?;
+        assert_stopped!(
+            Error::Unscoped { .. },
+            [send("mysql", "select * from projects where id = 1")]
+        );
         Ok(())
     })
     .await
