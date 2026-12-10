@@ -3,6 +3,7 @@ mod common;
 use common::{Note, tenant_migrations};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, seeder, values};
+use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{Tenant, TenantryServiceProvider, central, run, tenants};
@@ -14,8 +15,25 @@ async fn welcome() -> laravel::Result<()> {
     Ok(())
 }
 
-/// An application whose tenants can name their own database in `data`.
 fn app() -> Application {
+    configure().refresh_database().create()
+}
+
+/// The application of [`app`], in the `production` environment. A test there can't refresh a
+/// database, so the central database is a new SQLite database in memory.
+fn in_production() -> Application {
+    configure()
+        .with_env("APP_ENV", "production")
+        .with_config(|config, _| {
+            let mut central = ConnectionConfig::new("sqlite::memory:");
+            central.max_connections = 1;
+            config.database.add_connection("app", central);
+        })
+        .create()
+}
+
+/// An application whose tenants can name their own database in `data`.
+fn configure() -> ApplicationBuilder {
     let connection = |tenant: &Tenant| {
         let url = tenant
             .get("database")
@@ -35,8 +53,6 @@ fn app() -> Application {
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));
         })
-        .refresh_database()
-        .create()
 }
 
 /// A tenant that is in the `tenants` table, and whose database isn't built.
@@ -156,6 +172,33 @@ async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<
         .assert_successful();
     assert_eq!(run("initech", notes).await?, ["Welcome"]);
     app.command("tenants:seed missing").await.assert_failed();
+    Ok(())
+}
+
+#[laravel::test(app = in_production)]
+async fn seed_in_production_asks_first_without_force(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenants::create().id("acme").await?;
+    let question = "Are you sure you want to run this command?";
+
+    app.command("tenants:seed welcome")
+        .expects_confirmation(question, false)
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("Command cancelled.");
+    assert_eq!(run("acme", notes).await?, [""; 0]);
+
+    app.command("tenants:seed welcome")
+        .expects_confirmation(question, true)
+        .await
+        .assert_successful();
+    assert_eq!(run("acme", notes).await?, ["Welcome"]);
+
+    // With `--force`, the command asks nothing. A question here would get its default answer, no.
+    app.command("tenants:seed welcome --force")
+        .await
+        .assert_successful();
+    assert_eq!(run("acme", notes).await?, ["Welcome", "Welcome"]);
     Ok(())
 }
 
