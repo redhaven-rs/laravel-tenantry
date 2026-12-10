@@ -371,20 +371,22 @@ const OWNER: &str = "_tenant";
 /// tenants share, such as Redis, a cookie, or a central `sessions` table.
 #[middleware]
 pub(crate) async fn keep_sessions_apart(request: Request, next: Next) -> laravel::Result<Response> {
-    if let Ok(session) = request.session() {
-        let owner = tenant::current().map_or_default(|id| id.to_string());
-        let stamp = session.get::<String>(OWNER);
+    let Ok(session) = request.session().cloned() else {
+        return Ok(next.run(request).await);
+    };
+    let owner = tenant::current().map_or_default(|id| id.to_string());
 
-        if stamp.as_deref() != Some(owner.as_str()) {
-            // A session without an owner is new, or older than this check.
-            if stamp.is_some() || !session.all().is_empty() {
-                session.invalidate()?;
-            }
-            session.put(OWNER, owner);
-        }
+    // A session without the stamp can be another tenant's, or older than this check.
+    if session.get::<String>(OWNER).as_deref() != Some(owner.as_str()) {
+        session.invalidate()?;
+        session.put(OWNER, owner.clone());
     }
 
-    Ok(next.run(request).await)
+    let response = next.run(request).await;
+    // Work that invalidates or flushes the session takes the stamp away. The session is still
+    // this owner's, so the next request keeps what the work put in it.
+    session.put(OWNER, owner);
+    Ok(response)
 }
 
 /// Stops a request that no tenant serves with a 404. Put it on the routes of the tenants.

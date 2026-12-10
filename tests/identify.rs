@@ -32,11 +32,20 @@ async fn recall(request: Request) -> laravel::Result<String> {
         .unwrap_or_else(|| "nothing".to_owned()))
 }
 
+/// Starts a new session with a message for the next request, as a logout does.
+async fn sign_out(request: Request) -> laravel::Result<&'static str> {
+    let session = request.session()?;
+    session.invalidate()?;
+    session.put("secret", format!("{} signed out", whoami().await));
+    Ok("signed out")
+}
+
 fn web(route: &mut Router) {
     route.get("/whoami", whoami);
     route.get("/name", name);
     route.get("/remember", remember);
     route.get("/recall", recall);
+    route.get("/sign-out", sign_out);
     route.get("/t/{tenant}/whoami", whoami);
     route.middleware(require_tenant).group(|route| {
         route.get("/tenant-only", whoami);
@@ -427,6 +436,27 @@ async fn a_session_stays_with_its_tenant(app: Application) {
         .await
         .assert_ok()
         .assert_see("nothing");
+}
+
+/// A session that the application starts again stays with its tenant, with what it holds.
+#[laravel::test(app = by_request_data)]
+async fn a_session_that_the_application_starts_again_keeps_its_tenant(app: Application) {
+    let acme = app.get("/sign-out?tenant=acme").await;
+    let central = app.get("/sign-out").await;
+
+    let recall = |url, from| app.get(url).with_cookies_from(from);
+    recall("/recall?tenant=acme", &acme)
+        .await
+        .assert_ok()
+        .assert_see("acme signed out");
+    recall("/recall?tenant=7", &acme)
+        .await
+        .assert_ok()
+        .assert_see("nothing");
+    recall("/recall", &central)
+        .await
+        .assert_ok()
+        .assert_see("central signed out");
 }
 
 /// A session from before Tenantry has no owner, so it can be another tenant's.
