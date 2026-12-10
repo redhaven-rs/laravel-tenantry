@@ -1,21 +1,32 @@
 #!/usr/bin/env bash
 # Tests the mutants in the lines that differ from main, on the database of
 # `TENANTRY_TEST_DATABASE`. A run skips each mutant that an earlier run caught, on any database.
-# With `--last`, the script fails on a mutant that no run caught. The other arguments go to
-# cargo-mutants, such as `--shard 3/8`. `MUTANTS_BASE` names a commit to differ from instead of main.
+# With `--last`, the script fails on a mutant that no run caught. With `--shard 3/8`, each run
+# tests the same eighth of the mutants. The other arguments go to cargo-mutants. `MUTANTS_BASE`
+# names a commit to differ from instead of main.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 last=false
-if [ "${1:-}" = --last ]; then
-  last=true
+shard=
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --last) last=true ;;
+    --shard)
+      shard=${2:?--shard needs a shard, such as 3/8}
+      shift
+      ;;
+    --shard=*) shard=${1#--shard=} ;;
+    *) args+=("$1") ;;
+  esac
   shift
-fi
+done
 
 out="${RUNNER_TEMP:-target}/mutants"
 base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
 diff=$(git diff "$base" -- src)
-if [ "$diff" != "$(cat "$out/changed.diff" 2>/dev/null)" ]; then
+if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; then
   rm -rf "$out"
   mkdir -p "$out"
   if [ -n "$diff" ]; then printf '%s\n' "$diff" >"$out/changed.diff"; else : >"$out/changed.diff"; fi
@@ -25,9 +36,22 @@ fi
 in_place=()
 if [ -n "${CI:-}" ]; then in_place=(--in-place); fi
 
+# cargo-mutants drops the caught mutants before it divides the rest into shards. Then each
+# database would get other mutants. So the script names the shard's mutants from the whole list,
+# and keeps to them.
+only=()
+if [ -n "$shard" ]; then
+  names=$(cargo mutants --list --in-diff "$out/changed.diff" --shard "$shard" "${args[@]}")
+  if [ -z "$names" ]; then
+    echo "Shard $shard has no mutants."
+    exit 0
+  fi
+  only=(--re "^($(printf '%s\n' "$names" | sed -E 's/[][\.*+?(){}^$|]/\\&/g' | paste -sd '|'))\$")
+fi
+
 status=0
 cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" \
-  "${in_place[@]}" --baseline skip --timeout 300 "$@" || status=$?
+  "${in_place[@]}" --baseline skip --timeout 300 "${only[@]}" "${args[@]}" || status=$?
 
 case "$status" in
   # 3: a mutant made the tests hang, so they caught it.
