@@ -28,6 +28,7 @@ use laravel_tenantry::{
     Error, TenantryServiceProvider, by, central, id, migrate, run, scope, tenants,
 };
 use serde_json::json;
+use tokio::sync::Notify;
 
 /// The databases of one test. Each test has its own, so the tests run at the same time.
 struct Deployment {
@@ -91,6 +92,17 @@ impl Deployment {
     /// An application in which each tenant has a database of its own.
     fn with_databases(&self) -> Application {
         let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+
+        self.configure()
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+            .create()
+    }
+
+    /// An application in which the tenants have no database of their own.
+    fn without_databases(&self) -> Application {
+        let provider = TenantryServiceProvider::new().identify(by::domain());
 
         self.configure()
             .with_providers(|providers| {
@@ -405,6 +417,49 @@ async fn a_create_that_the_server_refuses_returns_the_servers_error() -> laravel
     deployment.run(deployment.with_databases(), test).await
 }
 
+/// Another add commits the domain after this add checks that the domain is free, and before this
+/// add inserts it.
+#[laravel::test]
+async fn an_add_domain_that_another_add_overtakes_says_that_the_domain_is_taken()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("overtaken_domain");
+    let test = async |_| {
+        tenants::create().id("acme").await?;
+        tenants::create().id("globex").await?;
+        let (held, checked) = (Notify::new(), Arc::new(Notify::new()));
+        db::listen({
+            let checked = Arc::clone(&checked);
+            move |query| {
+                if query.sql.contains("exists") {
+                    checked.notify_one();
+                }
+            }
+        });
+
+        // The other add holds its row until this add has checked.
+        let other = central(|| {
+            db::transaction(async |_| {
+                let globex = values! { domain: "shared.test", tenant_id: "globex" };
+                db::table("domains").insert(globex).await?;
+                held.notify_one();
+                checked.notified().await;
+                Ok(())
+            })
+        });
+        let this = async {
+            held.notified().await;
+            tenants::add_domain("acme", "shared.test").await
+        };
+        let (other, added) = tokio::join!(other, this);
+        other?;
+
+        assert_stopped!(Error::DomainTaken { .. }, [async { added }]);
+        Ok(())
+    };
+
+    deployment.run(deployment.without_databases(), test).await
+}
+
 /// How many sessions the server has on the database of tenant `id`.
 async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i64>> {
     let Some(server) = deployment.server() else {
@@ -679,6 +734,45 @@ async fn a_delete_that_loses_the_database_leaves_no_data_for_a_new_tenant() -> l
     };
 
     deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn an_add_domain_that_loses_the_database_leaves_the_domain_free() -> laravel::Result<()> {
+    let deployment = Deployment::new("lost_domain");
+    let test = async |_| {
+        let faults = Faults::install();
+        tenants::create().id("whole").await?;
+        let (added, statements) = faults
+            .during(NONE, tenants::add_domain("whole", "whole.test"))
+            .await;
+        added?;
+
+        let check = async |id: String, outage| {
+            tenants::create().id(&id).await?;
+            let domain = format!("{id}.test");
+
+            let (added, _) = faults
+                .during(outage, tenants::add_domain(&id, &domain))
+                .await;
+
+            // A domain that the database didn't add isn't taken, and a second add adds it.
+            if tenants::for_domain(&domain).await?.is_none() {
+                let Err(error) = added else {
+                    return expect(false, "the add returned no error");
+                };
+                let taken = matches!(error.downcast_ref(), Some(Error::DomainTaken { .. }));
+                expect(!taken, "the add says that the domain is taken")?;
+                tenants::add_domain(&id, &domain).await?;
+            }
+            Ok(())
+        };
+        let broken = each_outage(&faults, statements, check).await;
+
+        assert!(broken.is_empty(), "{broken:#?}");
+        Ok(())
+    };
+
+    deployment.run(deployment.without_databases(), test).await
 }
 
 #[laravel::test]

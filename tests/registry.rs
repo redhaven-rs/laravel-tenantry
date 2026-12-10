@@ -3,12 +3,13 @@ mod common;
 use common::{Note, assert_stopped, tenant_migrations, with_databases, with_provider};
 use laravel::config::database::ConnectionConfig;
 use laravel::config::filesystems::LocalDisk;
+use laravel::event::Event;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::{event, storage};
 use laravel_tenantry::{
-    Error, Tenant, TenantCreated, TenantDeleted, TenantUpdated, TenantryServiceProvider, by,
-    central, path, run, tenant, tenants,
+    Error, Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantUpdated,
+    TenantryServiceProvider, by, central, path, run, tenant, tenants,
 };
 use serde_json::json;
 
@@ -97,6 +98,38 @@ async fn create_refuses_a_tenant_or_a_domain_that_exists(_app: Application) -> l
     );
 
     assert_eq!(tenants::all().await?.len(), 1);
+    Ok(())
+}
+
+/// An application in which another create of the tenant `twin` wins while a create of it builds
+/// the database, as another process can.
+fn with_a_twin() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(tenant_migrations());
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |event: Event<TenantEntered>| {
+                if event.id == "twin" && tenants::find("twin").await?.is_none() {
+                    tenants::create().id("twin").await?;
+                }
+                Ok(())
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .refresh_database()
+        .create()
+}
+
+/// The tenant that wins has the connection, so the create that loses keeps it.
+#[laravel::test(app = with_a_twin)]
+async fn a_create_that_another_create_wins_keeps_the_connection(
+    _app: Application,
+) -> laravel::Result<()> {
+    assert_stopped!(Error::TenantExists { .. }, [tenants::create().id("twin")]);
+
+    assert!(laravel::db::manager().connection("tenant_twin").is_ok());
+    assert_eq!(run("twin", notes).await?, 0);
     Ok(())
 }
 
@@ -408,6 +441,28 @@ fn a_url_is_on_the_first_domain_of_the_tenant(_app: Application) {
         Some("https://acme.portal.example.com:8443/invoices")
     );
     assert_eq!(tenant(&[]).url("/invoices"), None);
+}
+
+fn with_an_ipv6_app_url() -> Application {
+    common::configure()
+        .with_env("APP_URL", "http://[::1]")
+        .create()
+}
+
+/// The colons of an IPv6 address in `APP_URL` start no port.
+#[laravel::test(app = with_an_ipv6_app_url)]
+fn a_url_takes_no_port_from_an_ipv6_address(_app: Application) {
+    let acme = Tenant {
+        id: "acme".to_owned(),
+        data: json!({}),
+        domains: vec!["acme.test".to_owned()],
+        down: false,
+    };
+
+    assert_eq!(
+        acme.url("/invoices").as_deref(),
+        Some("http://acme.test/invoices")
+    );
 }
 
 /// An application whose tenants name their own database in `data`.
