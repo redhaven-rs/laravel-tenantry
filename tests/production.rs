@@ -460,6 +460,71 @@ async fn an_add_domain_that_another_add_overtakes_says_that_the_domain_is_taken(
     deployment.run(deployment.without_databases(), test).await
 }
 
+/// On SQLite, the first write of a create locks the file. So creates at the same moment wait for
+/// each other, and none fails.
+#[laravel::test]
+async fn creates_of_other_tenants_at_the_same_moment_all_succeed() -> laravel::Result<()> {
+    let deployment = Deployment::new("crowd");
+    let test = async |_| {
+        let ids = ["acme", "globex", "hooli", "initech", "umbrella", "wonka"];
+        let created = together(ids.map(|id| tenants::create().id(id).into_future())).await;
+
+        for created in created {
+            created?;
+        }
+        assert_eq!(tenants::all().await?.len(), ids.len());
+        Ok(())
+    };
+
+    deployment.run(deployment.without_databases(), test).await
+}
+
+/// Another create commits the tenant while the insert of this create waits for it.
+#[laravel::test]
+async fn a_create_that_another_create_overtakes_says_that_the_tenant_exists() -> laravel::Result<()>
+{
+    let deployment = Deployment::new("overtaken_tenant");
+    let test = async |_| {
+        let (held, inserting) = (Notify::new(), Arc::new(Notify::new()));
+        let inserts = AtomicUsize::new(0);
+        db::manager().before_executing({
+            let inserting = Arc::clone(&inserting);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase();
+                if sql.starts_with("insert") && sql.contains("tenants") {
+                    // The first insert is the other create's.
+                    if inserts.fetch_add(1, Ordering::SeqCst) == 1 {
+                        inserting.notify_one();
+                    }
+                }
+                Ok(())
+            }
+        });
+
+        // The other create holds its row until this create inserts.
+        let other = central(|| {
+            db::transaction(async |_| {
+                let twin = values! { id: "twin", data: &json!({}) };
+                db::table("tenants").insert(twin).await?;
+                held.notify_one();
+                inserting.notified().await;
+                Ok(())
+            })
+        });
+        let this = async {
+            held.notified().await;
+            tenants::create().id("twin").await
+        };
+        let (other, created) = tokio::join!(other, this);
+        other?;
+
+        assert_stopped!(Error::TenantExists { .. }, [async { created }]);
+        Ok(())
+    };
+
+    deployment.run(deployment.without_databases(), test).await
+}
+
 /// How many sessions the server has on the database of tenant `id`.
 async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i64>> {
     let Some(server) = deployment.server() else {
