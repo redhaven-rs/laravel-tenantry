@@ -34,7 +34,13 @@ fi
 
 # In CI, the tree is a throwaway copy. Elsewhere, cargo-mutants copies it first.
 in_place=()
-if [ -n "${CI:-}" ]; then in_place=(--in-place); fi
+if [ -n "${CI:-}" ]; then
+  in_place=(--in-place)
+else
+  # Cargo can't tell the copy's builds from the checkout's. So the copy builds in a folder of its
+  # own. Else a later test of the checkout runs the last mutant.
+  export CARGO_TARGET_DIR="$PWD/target/mutants-build"
+fi
 
 # cargo-mutants drops the caught mutants before it divides the rest into shards. Then each
 # database would get other mutants. So the script names the shard's mutants from the whole list,
