@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use laravel::config::database::ConnectionConfig;
     reason = "the tests create and drop databases by hand, as a person does"
 )]
 use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::sqlx::{Connection as _, Executor as _, PgConnection};
 use laravel::db::{self, AnyConnection, Driver, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
@@ -324,6 +325,80 @@ async fn creates_and_deletes_of_one_tenant_at_the_same_moment_have_one_winner()
         }
         assert_eq!(tenants::find("twin").await?, None);
         assert!(!deployment.left("twin").await?);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+/// Runs `sql` on the PostgreSQL server of `url` from a connection of its own, as another process
+/// does, and waits for it. A hook before a statement can't await, so the work has a thread of its
+/// own.
+fn in_another_process(url: &str, sql: &str) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut connection = PgConnection::connect(url).await.unwrap();
+                connection.execute(AssertSqlSafe(sql)).await.unwrap();
+                connection.close().await.unwrap();
+            });
+        });
+    });
+}
+
+#[laravel::test]
+async fn a_create_uses_the_database_that_another_process_creates_first() -> laravel::Result<()> {
+    let deployment = Deployment::new("raced");
+    let test = async |_| {
+        // PostgreSQL has no `CREATE DATABASE IF NOT EXISTS`. So another process can create the
+        // database between Tenantry's check and its statement.
+        if db::default_connection()?.driver() != Driver::Postgres {
+            return Ok(());
+        }
+        let url = deployment.server.clone().expect("PostgreSQL is a server");
+        let raced = Arc::new(AtomicBool::new(false));
+        db::manager().before_executing({
+            let raced = Arc::clone(&raced);
+            move |query| {
+                if query.sql.starts_with("CREATE DATABASE") && !raced.swap(true, Ordering::SeqCst) {
+                    in_another_process(&url, &query.sql);
+                }
+                Ok(())
+            }
+        });
+
+        tenants::create().id("acme").await?;
+        assert!(raced.load(Ordering::SeqCst), "the create made no database");
+        assert_eq!(run("acme", notes).await?, 0);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn a_create_that_the_server_refuses_returns_the_servers_error() -> laravel::Result<()> {
+    let deployment = Deployment::new("refused");
+    let test = async |_| {
+        // SQLite creates its own file.
+        if deployment.server.is_none() {
+            return Ok(());
+        }
+        // The hook stops the statement, as a server that refuses it does.
+        db::manager().before_executing(|query| {
+            if query.sql.starts_with("CREATE DATABASE") {
+                return Err(laravel::Error::msg("permission denied to create database"));
+            }
+            Ok(())
+        });
+
+        let refused = tenants::create().id("acme").await.unwrap_err();
+        assert_eq!(refused.to_string(), "permission denied to create database");
+        assert_eq!(tenants::find("acme").await?, None);
         Ok(())
     };
 
