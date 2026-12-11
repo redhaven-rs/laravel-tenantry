@@ -25,7 +25,7 @@ done
 
 out="${RUNNER_TEMP:-target}/mutants"
 base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
-diff=$(git diff "$base" -- src)
+diff=$(git diff "$base" -- src crates)
 if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; then
   rm -rf "$out"
   mkdir -p "$out"
@@ -42,12 +42,16 @@ else
   export CARGO_TARGET_DIR="$PWD/target/mutants-build"
 fi
 
+# Both crates get mutants. The tests of both run on each one: the database tests of
+# `laravel-tenantry` check the guard crate too.
+workspace=(--workspace --test-workspace true)
+
 # cargo-mutants drops the caught mutants before it divides the rest into shards. Then each
 # database would get other mutants. So the script names the shard's mutants from the whole list,
 # and keeps to them.
 only=()
 if [ -n "$shard" ]; then
-  list=(cargo mutants --list --colors never --in-diff "$out/changed.diff" "${args[@]}")
+  list=(cargo mutants --list --colors never --in-diff "$out/changed.diff" "${workspace[@]}" "${args[@]}")
   names=$("${list[@]}" --shard "$shard" | sort)
   if [ -z "$names" ]; then
     echo "Shard $shard has no mutants."
@@ -62,7 +66,7 @@ if [ -n "$shard" ]; then
 fi
 
 status=0
-cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" \
+cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "${workspace[@]}" \
   "${in_place[@]}" --baseline skip --timeout 300 "${only[@]}" "${args[@]}" || status=$?
 
 case "$status" in

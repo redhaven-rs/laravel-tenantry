@@ -269,7 +269,7 @@ impl ServiceProvider for TenantryServiceProvider {
             let guard = Guard::new(self.tenancy.tables.clone());
             app.resolve::<DatabaseManager>()
                 .await?
-                .before_executing(move |query| guard.check(query));
+                .before_executing(move |query| guard::check(&guard, query));
         }
 
         Ok(())

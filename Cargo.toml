@@ -1,29 +1,48 @@
-[package]
-name = "laravel-tenantry"
+[workspace]
+members = ["crates/guard"]
+default-members = [".", "crates/guard"]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Multi-tenancy for Laravel for Rust."
 license = "MIT"
 repository = "https://github.com/redhaven-rs/laravel-tenantry"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+
+[package]
+name = "laravel-tenantry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Multi-tenancy for Laravel for Rust."
+license.workspace = true
+repository.workspace = true
 keywords = ["laravel", "multi-tenancy", "tenancy", "tenant", "saas"]
 categories = ["web-programming", "database"]
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+laravel-tenantry-guard = { version = "0.2.0", path = "crates/guard" }
 # The framework has no public API that runs migrations on a chosen connection, so
 # `src/database.rs` uses this crate's migrator. `laravel-rust` pins the same version.
 form_urlencoded = "1"
 laravel_database = { package = "laravel-rust-database", version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlparser = { version = "0.64", features = ["visitor"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
-# without one, so a build of this crate alone selects one here:
-# `cargo publish --features database-sqlite`.
+# without one, so a build of this crate alone selects one here. Publish the guard crate first:
+# `cargo publish -p laravel-tenantry-guard`, then `cargo publish -p laravel-tenantry --features
+# database-sqlite`.
 [features]
 database-mysql = ["laravel-rust/database-mysql"]
 database-postgres = ["laravel-rust/database-postgres"]
@@ -46,9 +65,5 @@ tokio = { version = "1", features = ["time"] }
 
 # Each target: the library, the tests, and `build.rs`. The rules for the library alone are at the
 # top of `src/lib.rs`. `clippy.toml` holds the banned functions and types.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-allow_attributes_without_reason = "warn"
+[lints]
+workspace = true
