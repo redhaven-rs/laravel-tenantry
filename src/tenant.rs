@@ -73,14 +73,12 @@ impl Tenant {
         let (scheme, authority) = app_url.split_once("://").unwrap_or(("http", app_url));
         let authority = authority.split('/').next().unwrap_or_default();
         let (host, port) = match authority.rfind(':') {
-            // A colon inside the brackets of an IPv6 address starts no port.
             Some(colon) if !authority[colon..].contains(']') => authority.split_at(colon),
             _ => (authority, ""),
         };
         let subdomain_of = if domain.contains('.') { "" } else { host };
         let dot = if subdomain_of.is_empty() { "" } else { "." };
 
-        // The path of a URL starts at the first `/` after its host.
         let path = match location.split_once("://") {
             Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
             None => location,
@@ -264,8 +262,6 @@ where
 {
     let connection = connection(&id);
 
-    // Work that already runs as this tenant enters no tenant, so it dispatches no event. It
-    // keeps the tenant's row, when the outer work has it.
     if let Some(Scope::Tenant(current, outer)) = Scope::current()
         && current == id
     {
@@ -367,8 +363,6 @@ where
 {
     let work = SCOPE.scope(scope, async move { work().await });
 
-    // Each scope keeps a copy of the future that it wraps, so the stack of a caller would grow
-    // with every nested `run`. The box keeps that growth on the heap.
     match connection {
         Some(connection) => Box::pin(db::using_connection(connection, work)).await,
         None => Box::pin(work).await,

@@ -8,7 +8,7 @@ Each rule of this crate is a check, and each failure names its fix:
 
 - `clippy.toml`: the functions and types that the crate replaces, such as a spawn that loses the tenant.
 - The top of `src/lib.rs`: the lints for the library alone.
-- `tests/architecture.rs`: which module uses which, and which modules use each framework surface.
+- `tests/architecture.rs`: which module uses which, which modules use each framework surface, and how many `//` comments `src/` has. That count only goes down.
 - `cargo semver-checks --only-explicit-features --features database-sqlite`: CI compares the public API with the version on crates.io. A break needs a new minor version in `Cargo.toml`.
 - `scripts/mutants-in-diff`: CI runs it on each pull request, on each database. A missed mutant is a changed line that no test checks. Run `scripts/mutants-in-diff --last` to see them on SQLite before you push.
 

@@ -196,7 +196,6 @@ impl Resolver for By {
         let tenant = match self.named(request)? {
             None => return Ok(None),
             Some(Named::Domain(domain)) => registry::for_host(&domain).await?,
-            // Text that can't be a tenant ID names no tenant, so it needs no query.
             Some(Named::Id(id)) => match TenantId::new(&id) {
                 Ok(id) => registry::find(id).await?,
                 Err(_) => None,
@@ -216,7 +215,6 @@ fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>,
         return Ok(None);
     }
 
-    // One central domain can be below another, so the host is tried against each of them.
     let label = central.iter().find_map(|central| host.label_below(central));
     match label {
         Some(label) if subdomains => Ok(Some(Named::Domain(label))),
@@ -273,15 +271,12 @@ pub(crate) async fn keep_sessions_apart(request: Request, next: Next) -> laravel
     };
     let owner = tenant::current().map_or_default(|id| id.to_string());
 
-    // A session without the stamp can be another tenant's, or older than this check.
     if session.get::<String>(OWNER).as_deref() != Some(owner.as_str()) {
         session.invalidate()?;
         session.put(OWNER, owner.clone());
     }
 
     let response = next.run(request).await;
-    // Work that invalidates or flushes the session takes the stamp away. The session is still
-    // this owner's, so the next request keeps what the work put in it.
     session.put(OWNER, owner);
     Ok(response)
 }
