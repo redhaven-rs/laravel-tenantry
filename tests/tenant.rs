@@ -542,6 +542,8 @@ fn an_id_reads_and_writes_as_its_text(_app: Application) -> laravel::Result<()> 
     assert_eq!(TenantId::from(-7), tenant_id("-7"));
     assert_eq!(TenantId::from(&acme), acme);
     assert_eq!(acme.to_string(), "acme");
+    assert_eq!(AsRef::<str>::as_ref(&acme), "acme");
+    assert!(acme == "acme" && acme != "globex");
     Ok(())
 }
 
