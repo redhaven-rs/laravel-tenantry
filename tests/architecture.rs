@@ -52,9 +52,9 @@ const SURFACES: [(&str, &[&str], &str); 5] = [
     ),
 ];
 
-/// The `//` comments of `src/`. The fact of a comment belongs in a name, a type, or a test that
-/// fails without it. The count only goes down.
-const COMMENTS: usize = 12;
+/// The doc lines on items that aren't `pub`. Rustdoc shows none of them, so each is a comment. The
+/// count only goes down.
+const PRIVATE_DOCS: usize = 186;
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
@@ -144,20 +144,39 @@ fn only_registry_identify_and_impersonation_turn_off_the_guard() {
 }
 
 #[test]
-fn the_library_gets_no_new_comments() {
+fn the_library_has_no_comments() {
     let found = comments();
-    let count = found.len();
+
     assert!(
-        count <= COMMENTS,
-        "\nThe library crates have {count} `//` comments, and `COMMENTS` in tests/architecture.rs allows \
-         {COMMENTS}:\n{}\nPut the fact of each new comment in a name, a type, or a test that \
-         fails without it. Then delete the comment.\n",
+        found.is_empty(),
+        "\nThe library crates have `//` comments:\n{}\nPut the fact of each comment in a name, a \
+         type, an assert's message, or a test that fails without it. Then delete the comment.\n",
+        found.join("\n"),
+    );
+}
+
+#[test]
+fn private_items_get_no_new_docs() {
+    let mut found = Vec::new();
+    for (file, text) in library_files() {
+        let mut docs = PrivateDocs::default();
+        docs.visit_file(&syn::parse_file(&text).expect("a file of the library parses"));
+        found.extend(docs.0.into_iter().map(|line| format!("{file}:{line}")));
+    }
+    let count = found.len();
+
+    assert!(
+        count <= PRIVATE_DOCS,
+        "\nItems that aren't `pub` have {count} doc lines, and `PRIVATE_DOCS` in \
+         tests/architecture.rs allows {PRIVATE_DOCS}. Rustdoc shows no private item, so its doc is \
+         a comment. Put the fact of each new doc line in a name, a type, an assert's message, or a \
+         test that fails without it. Then delete the line:\n{}\n",
         found.join("\n"),
     );
     assert!(
-        count >= COMMENTS,
-        "\nThe library crates have {count} `//` comments now. Lower `COMMENTS` in tests/architecture.rs to \
-         {count}, so that no new comment takes the free place.\n"
+        count >= PRIVATE_DOCS,
+        "\nItems that aren't `pub` have {count} doc lines now. Lower `PRIVATE_DOCS` in \
+         tests/architecture.rs to {count}, so that no new doc line takes the free place.\n"
     );
 }
 
@@ -296,16 +315,23 @@ fn files() -> Vec<(String, String)> {
     files
 }
 
+/// Each file of the library crates, as `src/tenant.rs`, with its text.
+fn library_files() -> Vec<(String, String)> {
+    let guard = "crates/guard/src/lib.rs";
+    let text = fs::read_to_string(format!("{}/{guard}", env!("CARGO_MANIFEST_DIR")))
+        .expect("crates/guard/src/lib.rs is readable");
+    files()
+        .into_iter()
+        .map(|(module, text)| (format!("src/{module}.rs"), text))
+        .chain([(guard.to_owned(), text)])
+        .collect()
+}
+
 /// Each `//` comment of the library crates, as `src/tenant.rs:12`. A doc comment doesn't count,
 /// and neither does `//` in a string.
 fn comments() -> Vec<String> {
     let mut found = Vec::new();
-    let guard = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/guard/src/lib.rs");
-    let guard = fs::read_to_string(guard).expect("crates/guard/src/lib.rs is readable");
-    let files = files()
-        .into_iter()
-        .map(|(module, text)| (format!("src/{module}.rs"), text));
-    for (file, text) in files.chain([("crates/guard/src/lib.rs".to_owned(), guard)]) {
+    for (file, text) in library_files() {
         let tokens: TokenStream = text.parse().expect("a file of src/ lexes");
         let mut literals = Vec::new();
         literal_spans(tokens, &mut literals);
@@ -486,6 +512,79 @@ impl<'ast> Visit<'ast> for Paths {
 /// The names of the functions in a file, methods too.
 #[derive(Default)]
 struct Functions(Vec<String>);
+
+/// The line of each doc comment on an item that isn't `pub`. A variant, and an item of a trait or
+/// of a trait's impl, is as public as its enum or its trait.
+#[derive(Default)]
+struct PrivateDocs(Vec<usize>);
+
+impl PrivateDocs {
+    fn docs(&mut self, attributes: &[syn::Attribute], visibility: &syn::Visibility) {
+        if matches!(visibility, syn::Visibility::Public(_)) {
+            return;
+        }
+        let docs = attributes.iter().filter(|attribute| {
+            attribute.path().is_ident("doc") && matches!(attribute.style, syn::AttrStyle::Outer)
+        });
+        self.0.extend(docs.map(|doc| doc.span().start().line));
+    }
+
+    fn fields(&mut self, fields: &syn::Fields, visibility: Option<&syn::Visibility>) {
+        for field in fields {
+            self.docs(&field.attrs, visibility.unwrap_or(&field.vis));
+        }
+    }
+}
+
+impl Visit<'_> for PrivateDocs {
+    fn visit_item(&mut self, item: &Item) {
+        let private = syn::Visibility::Inherited;
+        match item {
+            Item::Const(item) => self.docs(&item.attrs, &item.vis),
+            Item::Fn(item) => self.docs(&item.attrs, &item.vis),
+            Item::Mod(item) => self.docs(&item.attrs, &item.vis),
+            Item::Static(item) => self.docs(&item.attrs, &item.vis),
+            Item::Type(item) => self.docs(&item.attrs, &item.vis),
+            Item::Use(item) => self.docs(&item.attrs, &item.vis),
+            Item::Macro(item) => self.docs(&item.attrs, &private),
+            Item::Struct(item) => {
+                self.docs(&item.attrs, &item.vis);
+                self.fields(&item.fields, None);
+            }
+            Item::Enum(item) => {
+                self.docs(&item.attrs, &item.vis);
+                for variant in &item.variants {
+                    self.docs(&variant.attrs, &item.vis);
+                    self.fields(&variant.fields, Some(&item.vis));
+                }
+            }
+            Item::Trait(item) => {
+                self.docs(&item.attrs, &item.vis);
+                for inner in &item.items {
+                    let attributes = match inner {
+                        syn::TraitItem::Const(inner) => &inner.attrs,
+                        syn::TraitItem::Fn(inner) => &inner.attrs,
+                        syn::TraitItem::Type(inner) => &inner.attrs,
+                        _ => continue,
+                    };
+                    self.docs(attributes, &item.vis);
+                }
+            }
+            Item::Impl(item) if item.trait_.is_none() => {
+                for inner in &item.items {
+                    match inner {
+                        syn::ImplItem::Const(inner) => self.docs(&inner.attrs, &inner.vis),
+                        syn::ImplItem::Fn(inner) => self.docs(&inner.attrs, &inner.vis),
+                        syn::ImplItem::Type(inner) => self.docs(&inner.attrs, &inner.vis),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        visit::visit_item(self, item);
+    }
+}
 
 impl Visit<'_> for Functions {
     fn visit_item_fn(&mut self, item: &syn::ItemFn) {

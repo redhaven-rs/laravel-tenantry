@@ -102,10 +102,12 @@ async fn in_one_process<T>(
             let lock = held.query(until_the_transaction_ends).bind(database);
             lock.statement().await?;
         } else {
-            // MariaDB has no endless wait.
-            let until_the_session_ends = "SELECT CAST(GET_LOCK(CONCAT('tenantry:', \
-                SHA1(COALESCE(?, DATABASE()))), 86400) AS CHAR)";
-            let lock = held.query(until_the_session_ends).bind(database);
+            let until_the_session_ends_or_a_day_as_mariadb_has_no_endless_wait =
+                "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(COALESCE(?, DATABASE()))), 86400) \
+                 AS CHAR)";
+            let lock = held
+                .query(until_the_session_ends_or_a_day_as_mariadb_has_no_endless_wait)
+                .bind(database);
             if lock.scalar::<String>().await?.as_deref() != Some("1") {
                 return Err(Error::MigrationLock.into());
             }
@@ -171,11 +173,10 @@ pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
         connection
     };
     let copy = copy().await?;
-    // Tenantry can't rename the database of a connection that isn't a URL.
     if !copy.is_empty()
-        && let Ok(copied) = retarget(&connection, |url| with_suffix(url, &copy))
+        && let Ok(only_a_url_renames) = retarget(&connection, |url| with_suffix(url, &copy))
     {
-        connection = copied;
+        connection = only_a_url_renames;
     }
     manager.add_connection(name.clone(), connection);
     if let Err(error) = DatabaseName::of(&manager.connection(&name)?) {
@@ -369,20 +370,19 @@ pub(crate) async fn prepare(
     let manager = db::manager();
     let registered = manager.connection(&name)?;
 
-    // SQLite creates its own file, and an in-memory database belongs to its connection.
-    // In a test, the registered connection never commits, and each test would build the tables
-    // again. So any other database gets a connection that commits, and is built once.
-    let committing = match registered.driver() {
-        Driver::Sqlite => None,
-        _ => Some(manager.connect(registered.configuration().clone())?),
+    let the_connection_owns_an_sqlite_database = registered.driver() == Driver::Sqlite;
+    let commits_in_a_test_too = if the_connection_owns_an_sqlite_database {
+        None
+    } else {
+        Some(manager.connect(registered.configuration().clone())?)
     };
     let migrator = Migrator {
-        connection: committing.clone().unwrap_or(registered),
+        connection: commits_in_a_test_too.clone().unwrap_or(registered),
         migrations,
     };
     let built = async {
         check.await?;
-        if let Some(connection) = &committing {
+        if let Some(connection) = &commits_in_a_test_too {
             create(connection).await?;
         }
         migrator.migrate(|_| {}).await
@@ -392,7 +392,7 @@ pub(crate) async fn prepare(
         Box::pin(in_one_process(unlocked, &migrator.connection, built))
     });
     let ran = Box::pin(one_at_a_time(entered)).await;
-    if let Some(connection) = committing {
+    if let Some(connection) = commits_in_a_test_too {
         connection.close().await;
     }
 
@@ -460,8 +460,8 @@ pub(crate) async fn destroy<T>(
 }
 
 async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
-    // A test's own connection to the database stays open, and the next test uses its tables.
-    if laravel::config().app.env == Environment::Testing {
+    let the_next_test_uses_its_tables = laravel::config().app.env == Environment::Testing;
+    if the_next_test_uses_its_tables {
         return Ok(());
     }
 
@@ -472,13 +472,12 @@ async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
     }
     connection.close().await;
     let (server, database) = server(connection)?.ok_or(Error::NotAUrl)?;
-    let force = match connection.driver() {
-        // Other servers of the application can hold idle connections to the database.
+    let closing_idle_connections_of_other_servers = match connection.driver() {
         Driver::Postgres => " WITH (FORCE)",
         _ => "",
     };
     let sql = format!(
-        "DROP DATABASE IF EXISTS {}{force}",
+        "DROP DATABASE IF EXISTS {}{closing_idle_connections_of_other_servers}",
         database.quoted(connection.driver())
     );
     let dropped = statement(&server, sql).await;
@@ -494,15 +493,14 @@ fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, 
     let Some(database) = DatabaseName::of(connection)? else {
         return Ok(None);
     };
-    let always_there = match connection.driver() {
+    let every_account_can_open = match connection.driver() {
         Driver::Postgres => "postgres",
-        // Every MySQL and MariaDB account can open this database.
         Driver::MySql | Driver::MariaDb => "information_schema",
         Driver::Sqlite => return Ok(None),
     };
 
     let mut server = retarget(connection.configuration(), |url| {
-        with_database(url, always_there)
+        with_database(url, every_account_can_open)
     })?;
     server.read = None;
     server.init_sql.clear();
