@@ -648,4 +648,372 @@ mod tests {
             "select * from projects where tenant_id = ? and id in (select parent_id from projects)",
         ));
     }
+
+    /// Statements from a grammar whose verdict the test knows, and text from no grammar at all.
+    mod generated {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        const DRIVERS: [Driver; 4] = [
+            Driver::Sqlite,
+            Driver::Postgres,
+            Driver::MySql,
+            Driver::MariaDb,
+        ];
+
+        /// How a condition names the table of its column.
+        #[derive(Clone, Copy, Debug)]
+        enum Qualifier {
+            None,
+            Table,
+            Alias,
+            Other,
+        }
+
+        impl Qualifier {
+            /// Whether a column with this qualifier is a column of the statement's one table.
+            fn refers(self, alias: bool) -> bool {
+                match self {
+                    Self::None => true,
+                    Self::Table => !alias,
+                    Self::Alias => alias,
+                    Self::Other => false,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Value {
+            Number,
+            Text,
+            Placeholder,
+        }
+
+        /// Conditions that compare a column without pinning it to a value.
+        const LOOSE: [&str; 10] = [
+            "{q}tenant_id <> {v}",
+            "{q}tenant_id > {v}",
+            "{q}tenant_id IN ({v}, {v})",
+            "{q}tenant_id = {q}user_id",
+            "{q}tenant_id IS NULL",
+            "{q}tenant_id = {v} + 1",
+            "{q}name = {v}",
+            "{q}id > {v}",
+            "1 = 1",
+            "name = 'projects'",
+        ];
+
+        #[derive(Clone, Copy, Debug)]
+        enum Atom {
+            /// The tenant column equals a value.
+            Tenant(Qualifier, Value, bool),
+            /// The key equals a value.
+            Key(Qualifier, Value, bool),
+            Loose(usize, Qualifier, Value),
+        }
+
+        #[derive(Clone, Debug)]
+        enum Condition {
+            Atom(Atom),
+            Nested(Box<Condition>),
+            Not(Box<Condition>),
+            And(Box<Condition>, Box<Condition>),
+            Or(Box<Condition>, Box<Condition>),
+        }
+
+        impl Condition {
+            /// The conditions that the condition ANDs together at its top level.
+            fn conjuncts(&self) -> Vec<&Self> {
+                match self {
+                    Self::Nested(inner) => inner.conjuncts(),
+                    Self::And(left, right) => [left.conjuncts(), right.conjuncts()].concat(),
+                    _ => vec![self],
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum Kind {
+            Select { alias: bool },
+            Update,
+            Delete,
+            Insert(Vec<&'static str>),
+        }
+
+        #[derive(Clone, Debug)]
+        struct Statement {
+            driver: Driver,
+            quoted: bool,
+            tenant: bool,
+            kind: Kind,
+            condition: Option<Condition>,
+        }
+
+        impl Statement {
+            /// Whether the guard should let the statement through.
+            fn passes(&self) -> bool {
+                let (write, alias) = match &self.kind {
+                    _ if !self.tenant => return true,
+                    Kind::Insert(columns) => return columns.contains(&"tenant_id"),
+                    Kind::Select { alias } => (false, *alias),
+                    Kind::Update | Kind::Delete => (true, false),
+                };
+                let pins = |condition: &&Condition| match condition {
+                    Condition::Atom(Atom::Tenant(qualifier, ..)) => qualifier.refers(alias),
+                    Condition::Atom(Atom::Key(qualifier, ..)) => write && qualifier.refers(alias),
+                    _ => false,
+                };
+
+                self.condition
+                    .as_ref()
+                    .is_some_and(|condition| condition.conjuncts().iter().any(pins))
+            }
+
+            fn ident(&self, name: &str) -> String {
+                match (self.quoted, self.driver) {
+                    (false, _) => name.to_owned(),
+                    (true, Driver::MySql | Driver::MariaDb | Driver::Sqlite) => format!("`{name}`"),
+                    (true, Driver::Postgres) => format!(r#""{name}""#),
+                }
+            }
+
+            fn table(&self) -> String {
+                self.ident(if self.tenant { "projects" } else { "users" })
+            }
+
+            fn value(&self, value: Value) -> &'static str {
+                match (value, self.driver) {
+                    (Value::Number, _) => "1",
+                    (Value::Text, _) => "'acme'",
+                    (Value::Placeholder, Driver::Postgres) => "$1",
+                    (Value::Placeholder, _) => "?",
+                }
+            }
+
+            fn atom(&self, atom: Atom) -> String {
+                let qualifier = |qualifier| match qualifier {
+                    Qualifier::None => String::new(),
+                    Qualifier::Table => format!("{}.", self.table()),
+                    Qualifier::Alias => format!("{}.", self.ident("p")),
+                    Qualifier::Other => format!("{}.", self.ident("other")),
+                };
+                let equals = |column, q, v, flipped| {
+                    let column = format!("{}{}", qualifier(q), self.ident(column));
+                    let value = self.value(v);
+                    if flipped {
+                        format!("{value} = {column}")
+                    } else {
+                        format!("{column} = {value}")
+                    }
+                };
+                match atom {
+                    Atom::Tenant(q, v, flipped) => equals("tenant_id", q, v, flipped),
+                    Atom::Key(q, v, flipped) => equals("id", q, v, flipped),
+                    Atom::Loose(at, q, v) => LOOSE[at]
+                        .replace("{q}", &qualifier(q))
+                        .replace("{v}", self.value(v)),
+                }
+            }
+
+            fn condition(&self, condition: &Condition) -> String {
+                // AND binds tighter than OR, so an OR inside an AND needs its parentheses.
+                let operand = |operand: &Condition, and: bool| match operand {
+                    Condition::Or(..) if and => format!("({})", self.condition(operand)),
+                    _ => self.condition(operand),
+                };
+                match condition {
+                    Condition::Atom(atom) => self.atom(*atom),
+                    Condition::Nested(inner) => format!("({})", self.condition(inner)),
+                    Condition::Not(inner) => format!("NOT ({})", self.condition(inner)),
+                    Condition::And(left, right) => {
+                        format!("{} AND {}", operand(left, true), operand(right, true))
+                    }
+                    Condition::Or(left, right) => {
+                        format!("{} OR {}", operand(left, false), operand(right, false))
+                    }
+                }
+            }
+
+            fn sql(&self) -> String {
+                let table = self.table();
+                let filter = self
+                    .condition
+                    .as_ref()
+                    .map_or_default(|condition| format!(" WHERE {}", self.condition(condition)));
+                match &self.kind {
+                    Kind::Select { alias: false } => format!("SELECT * FROM {table}{filter}"),
+                    Kind::Select { alias: true } => {
+                        format!("SELECT * FROM {table} AS {}{filter}", self.ident("p"))
+                    }
+                    Kind::Update => {
+                        let name = self.ident("name");
+                        format!("UPDATE {table} SET {name} = 'acme'{filter}")
+                    }
+                    Kind::Delete => format!("DELETE FROM {table}{filter}"),
+                    Kind::Insert(columns) => {
+                        let names: Vec<_> = columns.iter().map(|name| self.ident(name)).collect();
+                        let values = vec!["1"; columns.len()];
+                        format!(
+                            "INSERT INTO {table} ({}) VALUES ({})",
+                            names.join(", "),
+                            values.join(", ")
+                        )
+                    }
+                }
+            }
+        }
+
+        fn qualifier() -> impl Strategy<Value = Qualifier> {
+            prop_oneof![
+                3 => Just(Qualifier::None),
+                2 => Just(Qualifier::Table),
+                1 => Just(Qualifier::Alias),
+                1 => Just(Qualifier::Other),
+            ]
+        }
+
+        fn value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Number),
+                Just(Value::Text),
+                Just(Value::Placeholder)
+            ]
+        }
+
+        fn condition() -> impl Strategy<Value = Condition> {
+            let atom = prop_oneof![
+                2 => (qualifier(), value(), any::<bool>())
+                    .prop_map(|(q, v, flipped)| Atom::Tenant(q, v, flipped)),
+                1 => (qualifier(), value(), any::<bool>())
+                    .prop_map(|(q, v, flipped)| Atom::Key(q, v, flipped)),
+                2 => (0..LOOSE.len(), qualifier(), value())
+                    .prop_map(|(at, q, v)| Atom::Loose(at, q, v)),
+            ];
+            atom.prop_map(Condition::Atom)
+                .prop_recursive(4, 16, 2, |inner| {
+                    let pair = (inner.clone(), inner.clone());
+                    prop_oneof![
+                        1 => inner.clone().prop_map(|inner| Condition::Nested(Box::new(inner))),
+                        1 => inner.clone().prop_map(|inner| Condition::Not(Box::new(inner))),
+                        3 => pair.prop_map(|(l, r)| Condition::And(Box::new(l), Box::new(r))),
+                        2 => (inner.clone(), inner)
+                            .prop_map(|(l, r)| Condition::Or(Box::new(l), Box::new(r))),
+                    ]
+                })
+        }
+
+        fn statement() -> impl Strategy<Value = Statement> {
+            let kind = prop_oneof![
+                any::<bool>().prop_map(|alias| Kind::Select { alias }),
+                Just(Kind::Update),
+                Just(Kind::Delete),
+                prop::sample::subsequence(vec!["tenant_id", "name", "user_id"], 1..=3)
+                    .prop_shuffle()
+                    .prop_map(Kind::Insert),
+            ];
+            (
+                prop::sample::select(DRIVERS.to_vec()),
+                any::<bool>(),
+                prop::bool::weighted(0.8),
+                kind,
+                prop::option::weighted(0.9, condition()),
+            )
+                .prop_map(|(driver, quoted, tenant, kind, condition)| Statement {
+                    driver,
+                    quoted,
+                    tenant,
+                    kind,
+                    condition,
+                })
+        }
+
+        /// Checks `sql` on each driver. Only text that names the tenant table is stopped.
+        fn on_each_driver(sql: &str) -> Result<(), TestCaseError> {
+            let guard = Guard::new(vec!["projects".into()]);
+            let named = sql.to_ascii_lowercase().contains("projects");
+            for driver in DRIVERS {
+                let stopped = guard.inspect(driver, sql, None).is_err();
+                prop_assert!(named || !stopped, "{:?} stops {}", driver, sql);
+            }
+            Ok(())
+        }
+
+        /// Words of SQL, in any order.
+        fn words() -> impl Strategy<Value = String> {
+            const WORDS: [&str; 40] = [
+                "select",
+                "update",
+                "delete",
+                "insert",
+                "into",
+                "values",
+                "from",
+                "where",
+                "set",
+                "and",
+                "or",
+                "not",
+                "in",
+                "exists",
+                "join",
+                "left",
+                "on",
+                "using",
+                "union",
+                "with",
+                "as",
+                "(",
+                ")",
+                ",",
+                ".",
+                ";",
+                "*",
+                "=",
+                "<>",
+                "?",
+                "$1",
+                "1",
+                "'a'",
+                "null",
+                "projects",
+                "projects",
+                "`projects`",
+                "\"projects\"",
+                "tenant_id",
+                "id",
+            ];
+            prop::collection::vec(prop::sample::select(WORDS.to_vec()), 0..40)
+                .prop_map(|words| words.join(" "))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1000))]
+
+            #[test]
+            fn the_guard_agrees_with_the_grammar(statement in statement()) {
+                let sql = statement.sql();
+                let guard = Guard::new(vec!["projects".into()]);
+                let inspected = guard.inspect(statement.driver, &sql, None);
+
+                let parsed = !matches!(inspected, Err((Violation::Unchecked, _)));
+                prop_assert!(parsed, "the parser refuses {}", sql);
+                prop_assert_eq!(inspected.is_ok(), statement.passes(), "{}", sql);
+            }
+
+            #[test]
+            fn the_guard_checks_any_words_without_a_panic(sql in words()) {
+                on_each_driver(&sql)?;
+            }
+
+            #[test]
+            fn the_guard_checks_any_text_without_a_panic(
+                before in any::<String>(),
+                after in any::<String>(),
+            ) {
+                on_each_driver(&format!("{before}{after}"))?;
+                on_each_driver(&format!("{before}projects{after}"))?;
+            }
+        }
+    }
 }
