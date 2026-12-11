@@ -101,8 +101,8 @@ struct Tenancy {
     tables: Vec<TenantTable>,
     database: Option<Database>,
     resolvers: Vec<Arc<dyn Stored>>,
-    /// `CENTRAL_DOMAINS`, in lower case.
-    central_domains: Option<Vec<String>>,
+    /// `CENTRAL_DOMAINS`.
+    central_domains: Option<Vec<identify::Host>>,
 }
 
 impl TenantryServiceProvider {
