@@ -8,7 +8,7 @@ use laravel::db::Seeders;
 use laravel_database::db::seeders;
 
 use crate::registry;
-use crate::{Error, Tenant, TenantId, database};
+use crate::{Error, Tenant, TenantId};
 
 /// Run the pending tenant migrations on the tenants' databases.
 #[derive(clap::Parser)]
@@ -31,7 +31,7 @@ impl Migrate {
 
         let mut outcome = Outcome::default();
         for tenant in &tenants {
-            let ran = database::prepare(tenant).await;
+            let ran = registry::prepare(tenant).await;
             outcome.show(
                 console,
                 tenant,

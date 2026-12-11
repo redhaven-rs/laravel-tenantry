@@ -279,7 +279,7 @@ impl IntoFuture for Create {
 async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel::Result<()> {
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
-    let built = match database::prepare(tenant).await {
+    let built = match database::prepare(tenant, async { Ok(()) }).await {
         Ok(_) => write(tenant).await,
         Err(error) => Err(error),
     };
@@ -287,7 +287,7 @@ async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel:
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
     match &built {
         Err(error) if !exists(error) => {
-            if generated && let Err(error) = database::destroy(tenant).await {
+            if generated && let Err(error) = database::destroy(tenant, async { Ok(()) }).await {
                 laravel::report(error);
             }
         }
@@ -380,7 +380,8 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// It takes the tenant [down](down) first, so no request writes to a tenant that loses its
 /// database. The row goes last, so no new tenant gets the ID while the database or a file stays.
-/// Then it dispatches [`TenantDeleted`].
+/// A [`migrate`] in any process waits for the drop and the row, so it doesn't build the database
+/// again. Then it dispatches [`TenantDeleted`].
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
@@ -398,9 +399,11 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let tenant = known(id.clone()).await?;
 
     down(&id).await?;
-    database::destroy(&tenant).await?;
-    delete_files(&id).await?;
-    if !central(|| remove(&id)).await? {
+    let removed = async {
+        delete_files(&id).await?;
+        central(|| remove(&id)).await
+    };
+    if !Box::pin(database::destroy(&tenant, removed)).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
     TenantDeleted { tenant }.dispatch().await
@@ -712,7 +715,8 @@ pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
 /// the tenant, so their code can read [`id`](crate::id).
 ///
 /// On PostgreSQL, MySQL, and MariaDB, it creates the database first when the server doesn't have
-/// it. SQLite creates its own file.
+/// it. SQLite creates its own file. The migrations of one tenant run in one process at a time. A
+/// [`delete`] of the tenant that ends first stops it, so it doesn't build the database again.
 ///
 /// # Errors
 ///
@@ -730,5 +734,14 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
         _ => Arc::new(known(id).await?),
     };
 
-    database::prepare(&tenant).await
+    prepare(&tenant).await
+}
+
+/// Runs the pending tenant migrations of `tenant`, which the caller read. A delete that ends
+/// first leaves no database, so then the migrations don't run, and it returns
+/// [`Error::UnknownTenant`].
+pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
+    let still_known = async { known(tenant.id.clone()).await.map(|_| ()) };
+
+    database::prepare(tenant, still_known).await
 }

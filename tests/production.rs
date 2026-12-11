@@ -214,6 +214,38 @@ impl Deployment {
         Ok(self.holding().await?.contains(&database))
     }
 
+    /// Locks the database of tenant `id`, as another process that migrates it or drops it does.
+    async fn hold(&self, id: &TenantId) -> laravel::Result<Held> {
+        let database = format!("{}{id}", self.prefix());
+        let Some(server) = self.server() else {
+            let file = format!("{}/{database}.sqlite-tenantry", self.directory());
+            let file = std::fs::File::create(file)?;
+            file.lock()?;
+            return Ok(Held::File(file));
+        };
+        if server.driver() != Driver::Postgres {
+            let lock = db::query!(
+                &server,
+                "SELECT GET_LOCK(CONCAT('tenantry:', SHA1({database})), 0)"
+            );
+            assert_eq!(lock.scalar::<i64>().await?, Some(1));
+            return Ok(Held::Session(server));
+        }
+
+        // A lock of PostgreSQL belongs to one database, and Tenantry takes it in this one.
+        server.close().await;
+        let mut postgres = ConnectionConfig::new(self.url("postgres"));
+        postgres.max_connections = 1;
+        let postgres = db::manager().connect(postgres)?;
+        let lock = db::query!(
+            &postgres,
+            "SELECT pg_advisory_lock(hashtextextended({database}, 8387231245791425145))"
+        );
+        lock.statement().await?;
+
+        Ok(Held::Session(postgres))
+    }
+
     /// Drops the database of tenant `id`, as a person does by hand.
     async fn drop_by_hand(&self, id: &TenantId) -> laravel::Result<()> {
         let server = self
@@ -225,6 +257,21 @@ impl Deployment {
         server.close().await;
 
         Ok(())
+    }
+}
+
+/// The lock of another process on a tenant's database. It ends when its file or its session closes.
+enum Held {
+    File(std::fs::File),
+    Session(AnyConnection),
+}
+
+impl Held {
+    async fn release(self) {
+        match self {
+            Self::File(file) => drop(file),
+            Self::Session(session) => session.close().await,
+        }
     }
 }
 
@@ -565,6 +612,56 @@ async fn a_create_that_another_create_overtakes_says_that_the_tenant_exists() ->
     };
 
     deployment.run(deployment.without_databases(), test).await
+}
+
+/// The work as the tenant read its row before the delete, so its `migrate` doesn't read it again
+/// until the lock.
+#[laravel::test]
+async fn a_migrate_that_a_delete_overtakes_builds_no_database() -> laravel::Result<()> {
+    let deployment = Deployment::new("overrun");
+    let test = async |_| {
+        tenants::create().id(tenant_id("acme")).await?;
+        // A process without the tenant's connection reads the row to enter the tenant.
+        db::manager().remove_connection("tenant_acme");
+        let migrated = run(tenant_id("acme"), || async {
+            tenants::delete(tenant_id("acme")).await?;
+            migrate(tenant_id("acme")).await
+        })
+        .await;
+
+        assert_stopped!(Error::UnknownTenant { .. }, [async { migrated }]);
+        assert!(!deployment.left(&tenant_id("acme")).await?);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
+async fn a_migrate_and_a_delete_wait_for_another_process_that_holds_the_database()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("held");
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(acme.clone()).await?;
+        let waits = async |work: &mut (dyn Future<Output = laravel::Result<()>> + Unpin)| {
+            let held = deployment.hold(&acme).await?;
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut *work).await;
+            assert!(early.is_err(), "the work didn't wait for the lock");
+            held.release().await;
+            work.await
+        };
+
+        waits(&mut Box::pin(async {
+            migrate(acme.clone()).await.map(|_| ())
+        }))
+        .await?;
+        waits(&mut Box::pin(tenants::delete(acme.clone()))).await?;
+        assert!(!deployment.left(&acme).await?);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
 }
 
 /// How many sessions the server has on the database of tenant `id`.

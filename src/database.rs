@@ -10,7 +10,7 @@ use laravel_database::db::migrations::Migrator;
 use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
-use crate::tenant::{self, Tenant};
+use crate::tenant::{self, Tenant, TenantId};
 use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
@@ -42,6 +42,13 @@ tokio::task_local! {
     static HOLDS_THE_LOCK: ();
     /// Set while a tenant's migrations run.
     static MIGRATING: ();
+    /// The tenants whose database lock the work holds, from [`in_one_process`].
+    static HOLDS_THE_DATABASE: Vec<TenantId>;
+}
+
+/// Whether the work holds the lock on the database of tenant `id`.
+fn holds_the_database(id: &TenantId) -> bool {
+    HOLDS_THE_DATABASE.try_with(|held| held.contains(id)) == Ok(true)
 }
 
 /// Runs `work` while no other work of this process builds or migrates a tenant.
@@ -58,29 +65,48 @@ pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
     HOLDS_THE_LOCK.scope((), work).await
 }
 
-/// Runs `work` while no other process migrates the database of `connection`. The lock is the
-/// database's own, so it ends when its process ends.
+/// Runs `work` while no other process creates, migrates, or drops the database of tenant `id`,
+/// whose connection is `connection`. The lock is on the server, so it exists before the database
+/// and after it. It ends when its process ends. A connection that isn't a URL names no server, so
+/// its lock is in its database. Work inside the lock, such as a listener, can take it again.
 async fn in_one_process<T>(
+    id: &TenantId,
     connection: &AnyConnection,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
-    let mut session = connection.configuration().clone();
-    session.max_connections = 1;
-    let session = db::manager().connect(session)?;
+    if holds_the_database(id) {
+        return work.await;
+    }
+    let mut held = HOLDS_THE_DATABASE
+        .try_with(Clone::clone)
+        .unwrap_or_default();
+    held.push(id.clone());
+    let work = HOLDS_THE_DATABASE.scope(held, work);
+
+    if connection.driver() == Driver::Sqlite {
+        let _held = lock_file(connection).await?;
+        return work.await;
+    }
+    let (session, database) = if let Some((server, database)) = server(connection)? {
+        (server, Some(database.0))
+    } else {
+        let mut session = connection.configuration().clone();
+        session.max_connections = 1;
+        (db::manager().connect(session)?, None)
+    };
     let done = async {
         let mut held = session.begin().await?;
         if session.driver() == Driver::Postgres {
-            let until_the_transaction_ends = "SELECT pg_advisory_xact_lock(8387231245791425145)";
-            held.query(until_the_transaction_ends).statement().await?;
+            let until_the_transaction_ends = "SELECT pg_advisory_xact_lock(hashtextextended(\
+                COALESCE($1::text, current_database()::text), 8387231245791425145))";
+            let lock = held.query(until_the_transaction_ends).bind(database);
+            lock.statement().await?;
         } else {
             // MariaDB has no endless wait.
-            let until_the_session_ends =
-                "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(DATABASE())), 86400) AS CHAR)";
-            let locked = held
-                .query(until_the_session_ends)
-                .scalar::<String>()
-                .await?;
-            if locked.as_deref() != Some("1") {
+            let until_the_session_ends = "SELECT CAST(GET_LOCK(CONCAT('tenantry:', \
+                SHA1(COALESCE(?, DATABASE()))), 86400) AS CHAR)";
+            let lock = held.query(until_the_session_ends).bind(database);
+            if lock.scalar::<String>().await?.as_deref() != Some("1") {
                 return Err(Error::MigrationLock.into());
             }
         }
@@ -91,6 +117,27 @@ async fn in_one_process<T>(
     session.close().await;
 
     done
+}
+
+/// Locks the file beside the SQLite database of `connection`, and returns it. The lock ends when
+/// the file closes. An in-memory database belongs to its process, so it needs no lock.
+async fn lock_file(connection: &AnyConnection) -> laravel::Result<Option<std::fs::File>> {
+    let database = connection.query(FILE).scalar::<String>().await?;
+    let Some(database) = database.filter(|file| !file.is_empty()) else {
+        return Ok(None);
+    };
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("{database}-tenantry"))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the thread only waits for the lock, and reads nothing of the tenant"
+    )]
+    let locked = tokio::task::spawn_blocking(move || file.lock().map(|()| file));
+
+    Ok(Some(locked.await.map_err(std::io::Error::other)??))
 }
 
 pub(crate) fn is_registered(connection: &str) -> bool {
@@ -302,8 +349,13 @@ fn path_of(location: &str) -> Option<usize> {
 }
 
 /// Creates the database of `tenant` when its server doesn't have it, and runs the pending
-/// tenant migrations on it.
-pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
+/// tenant migrations on it. First `check` runs, inside the lock that [`destroy`] takes too, so a
+/// delete that ends first can stop the work. Work that already holds the lock, such as a listener
+/// inside a create, skips `check`: the work that took the lock checked.
+pub(crate) async fn prepare(
+    tenant: &Tenant,
+    check: impl Future<Output = laravel::Result<()>>,
+) -> laravel::Result<usize> {
     if MIGRATING.try_with(|()| ()).is_ok() {
         return Err(Error::MigratesInMigration.into());
     }
@@ -328,23 +380,22 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
         connection: committing.clone().unwrap_or(registered),
         migrations,
     };
-    let ran = async {
+    let checked = holds_the_database(&tenant.id);
+    let built = async {
+        if !checked {
+            check.await?;
+        }
         if let Some(connection) = &committing {
-            one_at_a_time(create(connection)).await?;
+            create(connection).await?;
         }
         let row = Arc::new(tenant.clone());
         tenant::within(tenant.id.clone(), Some(row), || {
-            Box::pin(one_at_a_time(async {
-                let migrating = MIGRATING.scope((), migrator.migrate(|_| {}));
-                match &committing {
-                    Some(connection) => in_one_process(connection, migrating).await,
-                    None => migrating.await,
-                }
-            }))
+            Box::pin(MIGRATING.scope((), migrator.migrate(|_| {})))
         })
         .await
-    }
-    .await;
+    };
+    let locked = in_one_process(&tenant.id, &migrator.connection, built);
+    let ran = Box::pin(one_at_a_time(locked)).await;
     if let Some(connection) = committing {
         connection.close().await;
     }
@@ -388,38 +439,42 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
-/// Drops the database of `tenant`, and forgets its connection. On SQLite, other processes can
-/// hold a connection to the file, and a new file would leave them on the old one. So the file
-/// stays, and its tables are dropped.
-pub(crate) async fn destroy(tenant: &Tenant) -> laravel::Result<()> {
+/// Drops the database of `tenant`, forgets its connection, and then runs `then`. No other process
+/// creates or migrates the database until `then` ends. On SQLite, other processes can hold a
+/// connection to the file, and a new file would leave them on the old one. So the file stays, and
+/// its tables are dropped.
+pub(crate) async fn destroy<T>(
+    tenant: &Tenant,
+    then: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
     if tenant::central_connection().is_none() {
-        return Ok(());
+        return then.await;
     }
     let name = register(tenant).await?;
     let manager = db::manager();
     let connection = manager.connection(&name)?;
     manager.remove_connection(&name);
 
+    let dropped = async {
+        drop_database(&connection).await?;
+        then.await
+    };
+    in_one_process(&tenant.id, &connection, dropped).await
+}
+
+async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
     // A test's own connection to the database stays open, and the next test uses its tables.
     if laravel::config().app.env == Environment::Testing {
         return Ok(());
     }
 
     if connection.driver() == Driver::Sqlite {
-        // Another process can drop the same tables at the same moment, and then a drop fails.
-        // The next try reads the tables that are left.
-        let mut dropped = drop_all(&connection).await;
-        for _ in 0..9 {
-            if dropped.is_ok() {
-                break;
-            }
-            dropped = drop_all(&connection).await;
-        }
+        let dropped = drop_all(connection).await;
         connection.close().await;
         return dropped;
     }
     connection.close().await;
-    let (server, database) = server(&connection)?.ok_or(Error::NotAUrl)?;
+    let (server, database) = server(connection)?.ok_or(Error::NotAUrl)?;
     let force = match connection.driver() {
         // Other servers of the application can hold idle connections to the database.
         Driver::Postgres => " WITH (FORCE)",
