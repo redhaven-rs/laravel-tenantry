@@ -10,7 +10,7 @@ use laravel_database::db::migrations::Migrator;
 use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
-use crate::tenant::{self, Tenant, TenantId};
+use crate::tenant::{self, Tenant};
 use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
@@ -40,15 +40,23 @@ static PREPARING: Mutex<()> = Mutex::const_new(());
 tokio::task_local! {
     /// Set for the work that holds [`PREPARING`].
     static HOLDS_THE_LOCK: ();
-    /// Set while a tenant's migrations run.
-    static MIGRATING: ();
-    /// The tenants whose database lock the work holds, from [`in_one_process`].
-    static HOLDS_THE_DATABASE: Vec<TenantId>;
+    /// Set for the work that holds the lock on a tenant's database, from [`in_one_process`].
+    static HOLDS_A_DATABASE: ();
 }
 
-/// Whether the work holds the lock on the database of tenant `id`.
-fn holds_the_database(id: &TenantId) -> bool {
-    HOLDS_THE_DATABASE.try_with(|held| held.contains(id)) == Ok(true)
+/// Shows that the work holds no lock on a tenant's database, so [`in_one_process`] can take one.
+/// Work that held one lock and waited for another could wait for a process that waits for it.
+/// Inside a lock, only a tenant's migrations run the application's code.
+pub(crate) struct Unlocked(());
+
+impl Unlocked {
+    /// Returns [`Error::MigratesInMigration`] inside the lock on a tenant's database.
+    pub(crate) fn here() -> Result<Self, Error> {
+        match HOLDS_A_DATABASE.try_with(|()| ()) {
+            Ok(()) => Err(Error::MigratesInMigration),
+            Err(_) => Ok(Self(())),
+        }
+    }
 }
 
 /// Runs `work` while no other work of this process builds or migrates a tenant.
@@ -65,23 +73,15 @@ pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
     HOLDS_THE_LOCK.scope((), work).await
 }
 
-/// Runs `work` while no other process creates, migrates, or drops the database of tenant `id`,
-/// whose connection is `connection`. The lock is on the server, so it exists before the database
-/// and after it. It ends when its process ends. A connection that isn't a URL names no server, so
-/// its lock is in its database. Work inside the lock, such as a listener, can take it again.
+/// Runs `work` while no other process creates, migrates, or drops the database of `connection`.
+/// The lock is on the server, so it exists before the database and after it. It ends when its
+/// process ends. A connection that isn't a URL names no server, so its lock is in its database.
 async fn in_one_process<T>(
-    id: &TenantId,
+    _: Unlocked,
     connection: &AnyConnection,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
-    if holds_the_database(id) {
-        return work.await;
-    }
-    let mut held = HOLDS_THE_DATABASE
-        .try_with(Clone::clone)
-        .unwrap_or_default();
-    held.push(id.clone());
-    let work = HOLDS_THE_DATABASE.scope(held, work);
+    let work = HOLDS_A_DATABASE.scope((), work);
 
     if connection.driver() == Driver::Sqlite {
         let _held = lock_file(connection).await?;
@@ -350,15 +350,15 @@ fn path_of(location: &str) -> Option<usize> {
 
 /// Creates the database of `tenant` when its server doesn't have it, and runs the pending
 /// tenant migrations on it. First `check` runs, inside the lock that [`destroy`] takes too, so a
-/// delete that ends first can stop the work. Work that already holds the lock, such as a listener
-/// inside a create, skips `check`: the work that took the lock checked.
+/// delete that ends first can stop the work.
+///
+/// The work enters the tenant before it takes the lock, so the listeners of `TenantEntered` run
+/// outside it, and can take the lock of any tenant.
 pub(crate) async fn prepare(
     tenant: &Tenant,
     check: impl Future<Output = laravel::Result<()>>,
 ) -> laravel::Result<usize> {
-    if MIGRATING.try_with(|()| ()).is_ok() {
-        return Err(Error::MigratesInMigration.into());
-    }
+    let unlocked = Unlocked::here()?;
     let name = register(tenant).await?;
     let config = laravel::config();
     let migrations = config
@@ -380,22 +380,18 @@ pub(crate) async fn prepare(
         connection: committing.clone().unwrap_or(registered),
         migrations,
     };
-    let checked = holds_the_database(&tenant.id);
     let built = async {
-        if !checked {
-            check.await?;
-        }
+        check.await?;
         if let Some(connection) = &committing {
             create(connection).await?;
         }
-        let row = Arc::new(tenant.clone());
-        tenant::within(tenant.id.clone(), Some(row), || {
-            Box::pin(MIGRATING.scope((), migrator.migrate(|_| {})))
-        })
-        .await
+        migrator.migrate(|_| {}).await
     };
-    let locked = in_one_process(&tenant.id, &migrator.connection, built);
-    let ran = Box::pin(one_at_a_time(locked)).await;
+    let row = Arc::new(tenant.clone());
+    let entered = tenant::within(tenant.id.clone(), Some(row), || {
+        Box::pin(in_one_process(unlocked, &migrator.connection, built))
+    });
+    let ran = Box::pin(one_at_a_time(entered)).await;
     if let Some(connection) = committing {
         connection.close().await;
     }
@@ -444,6 +440,7 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
 /// connection to the file, and a new file would leave them on the old one. So the file stays, and
 /// its tables are dropped.
 pub(crate) async fn destroy<T>(
+    unlocked: Unlocked,
     tenant: &Tenant,
     then: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
@@ -459,7 +456,7 @@ pub(crate) async fn destroy<T>(
         drop_database(&connection).await?;
         then.await
     };
-    in_one_process(&tenant.id, &connection, dropped).await
+    in_one_process(unlocked, &connection, dropped).await
 }
 
 async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {

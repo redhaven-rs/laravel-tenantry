@@ -100,6 +100,10 @@ impl Tenant {
 ///
 /// A `run` inside work that already runs as the same tenant dispatches no event. A tenant's
 /// migrations run as the tenant, so a listener can run before the tenant's tables exist.
+///
+/// In [`migrate`](crate::migrate) and [`tenants::create`](crate::tenants::create), a listener
+/// runs before the lock on the tenant's database, so it can migrate, create, or delete any
+/// tenant. A listener of a create runs before the tenant has a row.
 #[derive(Event)]
 #[event(at_dispatch)]
 pub struct TenantEntered {

@@ -395,10 +395,12 @@ pub enum Error {
         "the application has no tenant database; call `TenantryServiceProvider::tenant_database`"
     )]
     NoTenantDatabase,
-    /// A tenant migration called [`migrate`] or [`tenants::create`].
+    /// A tenant migration called [`migrate`], [`tenants::create`], or [`tenants::delete`]. The
+    /// migrations hold the lock on their tenant's database, and work that holds one tenant's lock
+    /// and waits for another could wait for a process that waits for it.
     #[error(
-        "a tenant migration can't migrate or create a tenant, because one tenant's migrations run at a time; \
-         do that work after the migrations"
+        "a tenant migration can't migrate, create, or delete a tenant, because the migrations hold the lock on \
+         their tenant's database; do that work after the migrations"
     )]
     MigratesInMigration,
     /// MySQL or MariaDB gave no lock on a tenant's database to migrate it or to drop it.

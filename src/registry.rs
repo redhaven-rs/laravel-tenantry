@@ -270,6 +270,11 @@ impl IntoFuture for Create {
     }
 }
 
+tokio::task_local! {
+    /// The tenant whose database [`create`] builds. Its row comes after the build.
+    static BUILDING: TenantId;
+}
+
 /// Builds the database of `tenant`, then writes its rows. The rows come last, so no other work
 /// sees the tenant before its tables exist, and a build that ends before its end keeps no tenant.
 ///
@@ -277,9 +282,14 @@ impl IntoFuture for Create {
 /// so a build that fails drops it. An ID that the application chose can be in another process's
 /// build at the same moment, so that database stays.
 async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel::Result<()> {
+    let unlocked = database::Unlocked::here()?;
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
-    let built = match database::prepare(tenant, async { Ok(()) }).await {
+    let prepared = BUILDING.scope(
+        tenant.id.clone(),
+        database::prepare(tenant, async { Ok(()) }),
+    );
+    let built = match prepared.await {
         Ok(_) => write(tenant).await,
         Err(error) => Err(error),
     };
@@ -287,7 +297,8 @@ async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel:
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
     match &built {
         Err(error) if !exists(error) => {
-            if generated && let Err(error) = database::destroy(tenant, async { Ok(()) }).await {
+            let dropped = database::destroy(unlocked, tenant, async { Ok(()) });
+            if generated && let Err(error) = dropped.await {
                 laravel::report(error);
             }
         }
@@ -393,8 +404,10 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// Returns an error when the tenant doesn't exist, when the database can't be dropped, or when a
 /// disk can't delete the directory. The tenant stays then, down, and a second `delete` does the
-/// rest. It also returns the error of a listener that fails, and the tenant is gone then.
+/// rest. It also returns the error of a listener that fails, and the tenant is gone then. A
+/// tenant migration that calls it gets [`Error::MigratesInMigration`], and the tenant stays up.
 pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
+    let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
 
@@ -403,7 +416,7 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    if !Box::pin(database::destroy(&tenant, removed)).await? {
+    if !Box::pin(database::destroy(unlocked, &tenant, removed)).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
     TenantDeleted { tenant }.dispatch().await
@@ -718,12 +731,17 @@ pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
 /// it. SQLite creates its own file. The migrations of one tenant run in one process at a time. A
 /// [`delete`] of the tenant that ends first stops it, so it doesn't build the database again.
 ///
+/// It dispatches [`TenantEntered`](crate::TenantEntered) before it takes the lock on the
+/// tenant's database. So a listener can migrate, create, or delete another tenant, and no two
+/// processes wait for each other without end.
+///
 /// # Errors
 ///
 /// Returns an error when the application has no
 /// [tenant database](crate::TenantryServiceProvider::tenant_database), when the tenant doesn't
-/// exist, or when a migration fails. A tenant migration that
-/// calls it gets an error, because one tenant's migrations run at a time.
+/// exist, or when a migration fails. A tenant migration that calls it gets
+/// [`Error::MigratesInMigration`], because the migrations hold the lock on their tenant's
+/// database.
 pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
     let id = tenant.into();
     if tenant::central_connection().is_none() {
@@ -739,9 +757,16 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
 
 /// Runs the pending tenant migrations of `tenant`, which the caller read. A delete that ends
 /// first leaves no database, so then the migrations don't run, and it returns
-/// [`Error::UnknownTenant`].
+/// [`Error::UnknownTenant`]. Inside the create of `tenant`, such as in a listener, it reads no
+/// row, as the create doesn't: the create writes the row after the build.
 pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
-    let still_known = async { known(tenant.id.clone()).await.map(|_| ()) };
+    let building = BUILDING.try_with(|id| *id == tenant.id) == Ok(true);
+    let still_known = async {
+        if !building {
+            known(tenant.id.clone()).await?;
+        }
+        Ok(())
+    };
 
     database::prepare(tenant, still_known).await
 }

@@ -22,12 +22,14 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::sqlx::{Connection as _, Executor as _, PgConnection};
 use laravel::db::{self, AnyConnection, Driver, values};
+use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantId, TenantryServiceProvider, by, central, id, migrate, run, scope, tenants,
+    Error, TenantEntered, TenantId, TenantryServiceProvider, by, central, id, migrate, run, scope,
+    tenants,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -215,21 +217,25 @@ impl Deployment {
     }
 
     /// Locks the database of tenant `id`, as another process that migrates it or drops it does.
-    async fn hold(&self, id: &TenantId) -> laravel::Result<Held> {
+    /// Returns `None` when other work holds the lock.
+    async fn hold(&self, id: &TenantId) -> laravel::Result<Option<Held>> {
         let database = format!("{}{id}", self.prefix());
         let Some(server) = self.server() else {
             let file = format!("{}/{database}.sqlite-tenantry", self.directory());
             let file = std::fs::File::create(file)?;
-            file.lock()?;
-            return Ok(Held::File(file));
+            return match file.try_lock() {
+                Ok(()) => Ok(Some(Held::File(file))),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            };
         };
         if server.driver() != Driver::Postgres {
             let lock = db::query!(
                 &server,
                 "SELECT GET_LOCK(CONCAT('tenantry:', SHA1({database})), 0)"
             );
-            assert_eq!(lock.scalar::<i64>().await?, Some(1));
-            return Ok(Held::Session(server));
+            let held = lock.scalar::<i64>().await? == Some(1);
+            return Ok(held.then_some(Held::Session(server)));
         }
 
         // A lock of PostgreSQL belongs to one database, and Tenantry takes it in this one.
@@ -239,11 +245,11 @@ impl Deployment {
         let postgres = db::manager().connect(postgres)?;
         let lock = db::query!(
             &postgres,
-            "SELECT pg_advisory_lock(hashtextextended({database}, 8387231245791425145))"
+            "SELECT pg_try_advisory_lock(hashtextextended({database}, 8387231245791425145))"
         );
-        lock.statement().await?;
+        let held = lock.scalar::<bool>().await? == Some(true);
 
-        Ok(Held::Session(postgres))
+        Ok(held.then_some(Held::Session(postgres)))
     }
 
     /// Drops the database of tenant `id`, as a person does by hand.
@@ -645,7 +651,7 @@ async fn a_migrate_and_a_delete_wait_for_another_process_that_holds_the_database
         let acme = tenant_id("acme");
         tenants::create().id(acme.clone()).await?;
         let waits = async |work: &mut (dyn Future<Output = laravel::Result<()>> + Unpin)| {
-            let held = deployment.hold(&acme).await?;
+            let held = deployment.hold(&acme).await?.expect("no work holds acme");
             let early = tokio::time::timeout(Duration::from_millis(500), &mut *work).await;
             assert!(early.is_err(), "the work didn't wait for the lock");
             held.release().await;
@@ -662,6 +668,62 @@ async fn a_migrate_and_a_delete_wait_for_another_process_that_holds_the_database
     };
 
     deployment.run(deployment.with_databases(), test).await
+}
+
+/// Whether the listener of a migrate of acme migrated globex.
+static MIGRATED_GLOBEX: AtomicBool = AtomicBool::new(false);
+
+/// A listener of a migrate that migrates another tenant runs before the lock on its own tenant's
+/// database. Two processes whose listeners migrate each other's tenant then never wait for each
+/// other.
+#[laravel::test]
+async fn a_listener_that_waits_for_another_tenant_holds_no_lock() -> laravel::Result<()> {
+    let deployment = Deployment::new("listener");
+    let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
+    let app = deployment
+        .configure()
+        .with_events(|events, _| {
+            events.listen(async |event: Event<TenantEntered>| {
+                if event.id == "acme" {
+                    migrate(tenant_id("globex")).await?;
+                    MIGRATED_GLOBEX.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+    let test = async |_| {
+        let (acme, globex) = (tenant_id("acme"), tenant_id("globex"));
+        tenants::create().id(globex.clone()).await?;
+        tenants::create().id(acme.clone()).await?;
+        MIGRATED_GLOBEX.store(false, Ordering::SeqCst);
+
+        let other_process = deployment
+            .hold(&globex)
+            .await?
+            .expect("no work holds globex");
+        let mut migrated = Box::pin(migrate(acme.clone()));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut migrated).await;
+        assert!(early.is_err(), "the listener didn't wait for globex");
+        let acme_lock = deployment.hold(&acme).await?;
+        assert!(
+            acme_lock.is_some(),
+            "the migrate of acme held its lock while its listener waited for globex"
+        );
+        if let Some(acme_lock) = acme_lock {
+            acme_lock.release().await;
+        }
+        other_process.release().await;
+
+        assert_eq!(migrated.await?, 0);
+        assert!(MIGRATED_GLOBEX.load(Ordering::SeqCst));
+        Ok(())
+    };
+
+    deployment.run(app, test).await
 }
 
 /// How many sessions the server has on the database of tenant `id`.
