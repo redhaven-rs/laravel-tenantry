@@ -11,14 +11,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::tenant::{self, Id, Scope};
-use crate::{Error, central, database, identify};
+use crate::tenant::{self, Scope};
+use crate::{Error, TenantId, central, database, identify};
 
 /// A tenant of the application.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Tenant {
     /// The ID that [`run`](crate::run) takes. It also names the tenant's database.
-    pub id: String,
+    pub id: TenantId,
     /// What the application keeps about the tenant, such as its name or its plan.
     pub data: Value,
     /// The domains that serve the tenant, oldest first.
@@ -103,7 +103,7 @@ pub struct TenantUpdated {
 #[event(at_dispatch)]
 pub struct TenantEntered {
     /// The ID of the tenant that the work runs as.
-    pub id: String,
+    pub id: TenantId,
 }
 
 /// Work that [ran](crate::run) as the tenant with this ID ended. A listener still runs as the
@@ -113,7 +113,7 @@ pub struct TenantEntered {
 #[event(at_dispatch)]
 pub struct TenantLeft {
     /// The ID of the tenant that the work ran as.
-    pub id: String,
+    pub id: TenantId,
 }
 
 /// A tenant was [deleted](delete), with its database and its files.
@@ -142,13 +142,13 @@ pub struct TenantDeleted {
 pub async fn tenant() -> laravel::Result<Tenant> {
     match Scope::current() {
         Some(Scope::Tenant(_, Some(tenant))) => Ok(Tenant::clone(&tenant)),
-        Some(Scope::Tenant(id, None)) => laravel::once_for(id.to_string(), known).await,
+        Some(Scope::Tenant(id, None)) => laravel::once_for(id, known).await,
         _ => Err(Error::NoTenant.into()),
     }
 }
 
 /// The tenant with the ID `id`, which must exist.
-pub(crate) async fn known(id: String) -> laravel::Result<Tenant> {
+pub(crate) async fn known(id: TenantId) -> laravel::Result<Tenant> {
     match find(&id).await? {
         Some(tenant) => Ok(tenant),
         None => Err(Error::UnknownTenant { id }.into()),
@@ -169,8 +169,9 @@ pub async fn all() -> laravel::Result<Vec<Tenant>> {
 /// # Errors
 ///
 /// Returns an error when the query fails.
-pub async fn find(id: &str) -> laravel::Result<Option<Tenant>> {
-    Ok(load(Some(col("tenants.id").eq(id))).await?.pop())
+pub async fn find(id: impl Into<TenantId>) -> laravel::Result<Option<Tenant>> {
+    let id = id.into();
+    Ok(load(Some(col("tenants.id").eq(id.as_str()))).await?.pop())
 }
 
 /// Returns the tenant with the ID `id`.
@@ -179,8 +180,8 @@ pub async fn find(id: &str) -> laravel::Result<Option<Tenant>> {
 ///
 /// Returns an error with the status 404 when no tenant has the ID, or an error when the query
 /// fails.
-pub async fn find_or_fail(id: &str) -> laravel::Result<Tenant> {
-    known(id.to_owned()).await
+pub async fn find_or_fail(id: impl Into<TenantId>) -> laravel::Result<Tenant> {
+    known(id.into()).await
 }
 
 /// Returns the tenant whose [`domains`](Tenant::domains) hold `domain`. With
@@ -226,9 +227,9 @@ async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
 
     let mut tenants: Vec<Tenant> = Vec::new();
     for row in rows {
-        if tenants.last().is_none_or(|tenant| tenant.id != row.id) {
+        if tenants.last().is_none_or(|tenant| tenant.id != *row.id) {
             tenants.push(Tenant {
-                id: row.id,
+                id: TenantId::new(&row.id)?,
                 data: row.data,
                 domains: Vec::new(),
                 down: row.down,
@@ -280,7 +281,7 @@ pub fn create() -> Create {
 /// A tenant to create. See [`create`].
 #[must_use = "a tenant is created when you await it"]
 pub struct Create {
-    id: Option<String>,
+    id: Option<TenantId>,
     domains: Vec<String>,
     data: Value,
 }
@@ -292,12 +293,8 @@ impl Create {
     /// No other tenant has a new UUID, before or after. An ID that you choose can be the ID of a
     /// tenant that you deleted. The new tenant then gets what stays of the old one under that ID,
     /// such as values in a shared cache store.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "the public API takes a tenant ID by value, as `run` does"
-    )]
-    pub fn id(mut self, id: impl ToString) -> Self {
-        self.id = Some(id.to_string());
+    pub fn id(mut self, id: impl Into<TenantId>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -315,11 +312,13 @@ impl Create {
 
     async fn run(self) -> laravel::Result<Tenant> {
         let generated = self.id.is_none();
-        let chosen = self.id.unwrap_or_else(|| str::uuid().to_string());
-        let id = Id::new(&chosen)?;
+        let id = match self.id {
+            Some(id) => id,
+            None => TenantId::new(&str::uuid().to_string())?,
+        };
         let domains = self.domains.iter().map(|domain| served(domain));
         let tenant = Tenant {
-            id: chosen,
+            id: id.clone(),
             data: self.data,
             domains: domains.collect::<Result<_, _>>()?,
             down: false,
@@ -357,7 +356,7 @@ impl IntoFuture for Create {
 /// so a build that fails drops it. An ID that the application chose can be in another process's
 /// build at the same moment, so that database stays.
 async fn build(
-    id: &Id,
+    id: &TenantId,
     tenant: &Tenant,
     connection: String,
     generated: bool,
@@ -406,11 +405,11 @@ async fn write(tenant: &Tenant) -> laravel::Result<()> {
             // SQLite has no row lock. There, a transaction that reads before it writes fails when
             // another transaction writes. So this one writes first, and that locks the file.
             db::table("tenants")
-                .insert(values! { id: &tenant.id, data: &tenant.data })
+                .insert(values! { id: tenant.id.as_str(), data: &tenant.data })
                 .await?;
             let domains = tenant.domains.iter();
             let domains: Vec<_> = domains
-                .map(|domain| values! { domain: domain, tenant_id: &tenant.id })
+                .map(|domain| values! { domain: domain, tenant_id: tenant.id.as_str() })
                 .collect();
             if !domains.is_empty() {
                 db::table("domains").insert(domains).await?;
@@ -430,7 +429,7 @@ async fn write(tenant: &Tenant) -> laravel::Result<()> {
 /// Returns an error when the ID of `tenant`, or one of its domains, is in use.
 async fn free(tenant: &Tenant) -> laravel::Result<()> {
     if db::table("tenants")
-        .filter(col("id").eq(&tenant.id))
+        .filter(col("id").eq(tenant.id.as_str()))
         .exists()
         .await?
     {
@@ -451,16 +450,16 @@ async fn free(tenant: &Tenant) -> laravel::Result<()> {
 }
 
 /// Removes the rows of the tenant with the ID `id`, and returns whether the tenant had a row.
-async fn remove(id: &str) -> laravel::Result<bool> {
+async fn remove(id: &TenantId) -> laravel::Result<bool> {
     db::transaction(async |_| {
         for table in ["domains", "tenant_impersonations"] {
             db::table(table)
-                .filter(col("tenant_id").eq(id))
+                .filter(col("tenant_id").eq(id.as_str()))
                 .delete()
                 .await?;
         }
         let removed = db::table("tenants")
-            .filter(col("id").eq(id))
+            .filter(col("id").eq(id.as_str()))
             .delete()
             .await?;
         Ok(removed > 0)
@@ -486,15 +485,15 @@ async fn remove(id: &str) -> laravel::Result<bool> {
 /// Returns an error when the tenant doesn't exist, when the database can't be dropped, or when a
 /// disk can't delete the directory. The tenant stays then, down, and a second `delete` does the
 /// rest. It also returns the error of a listener that fails, and the tenant is gone then.
-pub async fn delete(id: &str) -> laravel::Result<()> {
-    let tenant = known(id.to_owned()).await?;
-    let id = Id::new(id)?;
+pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
+    let id = id.into();
+    let tenant = known(id.clone()).await?;
 
-    down(id.as_str()).await?;
+    down(&id).await?;
     database::destroy(&id, &tenant).await?;
     delete_files(&id).await?;
     // Another `delete` of the same tenant can remove the row first. It dispatches the event.
-    if !central(|| remove(id.as_str())).await? {
+    if !central(|| remove(&id)).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
     TenantDeleted { tenant }.dispatch().await
@@ -502,7 +501,7 @@ pub async fn delete(id: &str) -> laravel::Result<()> {
 
 /// Deletes the directory of the tenant from each disk. A disk that fails doesn't keep the
 /// directory on the other disks.
-async fn delete_files(id: &Id) -> laravel::Result<()> {
+async fn delete_files(id: &TenantId) -> laravel::Result<()> {
     let directory = tenant::directory(id);
     let mut deleted = Ok(());
     for name in laravel::config().filesystems.disks.keys() {
@@ -522,10 +521,10 @@ async fn delete_files(id: &Id) -> laravel::Result<()> {
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
-/// use laravel_tenantry::tenants;
+/// use laravel_tenantry::{TenantId, tenants};
 /// use serde_json::json;
 ///
-/// tenants::update("acme", |data| data["plan"] = json!("pro")).await?;
+/// tenants::update("acme".parse::<TenantId>()?, |data| data["plan"] = json!("pro")).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -538,22 +537,27 @@ async fn delete_files(id: &Id) -> laravel::Result<()> {
 /// Returns an error when the tenant doesn't exist, or when a query fails. It also returns the
 /// error of a listener that fails, and the change stays then. [`add_domain`] and
 /// [`remove_domain`] do the same.
-pub async fn update(id: &str, change: impl FnOnce(&mut Value) + Send) -> laravel::Result<Tenant> {
+pub async fn update(
+    id: impl Into<TenantId>,
+    change: impl FnOnce(&mut Value) + Send,
+) -> laravel::Result<Tenant> {
     #[derive(db::FromRow)]
     struct Stored {
         #[db(json)]
         data: Value,
     }
 
+    let id = id.into();
+
     central(|| {
         db::transaction(async |_| {
-            let tenant = || db::table("tenants").filter(col("id").eq(id));
+            let tenant = || db::table("tenants").filter(col("id").eq(id.as_str()));
             // SQLite has no row lock. There, a transaction that reads before it writes fails when
             // another transaction writes. So this one writes first, and that locks the file.
-            tenant().update(values! { id: id }).await?;
+            tenant().update(values! { id: id.as_str() }).await?;
             let stored = tenant().select(["data"]).lock_for_update();
             let Some(Stored { mut data }) = stored.get().await?.pop() else {
-                return Err(Error::UnknownTenant { id: id.to_owned() }.into());
+                return Err(Error::UnknownTenant { id: id.clone() }.into());
             };
             change(&mut data);
             tenant().update(values! { data: &data }).await?;
@@ -572,15 +576,19 @@ pub async fn update(id: &str, change: impl FnOnce(&mut Value) + Send) -> laravel
 ///
 /// Returns an error when the tenant doesn't exist, when the domain already serves a tenant, when
 /// the domain is a central domain or isn't a host name, or when the query fails.
-pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
+pub async fn add_domain(
+    id: impl Into<TenantId>,
+    domain: impl AsRef<str>,
+) -> laravel::Result<Tenant> {
+    let id = id.into();
     let domain = served(domain.as_ref())?;
-    known(id.to_owned()).await?;
+    known(id.clone()).await?;
     central(|| async {
         let domains = || db::table("domains");
         if domains().filter(col("domain").eq(&domain)).exists().await? {
             return Err(Error::DomainTaken { domain }.into());
         }
-        let added = domains().insert(values! { domain: &domain, tenant_id: id });
+        let added = domains().insert(values! { domain: &domain, tenant_id: id.as_str() });
         match added.await {
             // Another call can add the domain between the check and the insert.
             Err(error) if db::is_unique_violation(&error) => {
@@ -602,13 +610,17 @@ pub async fn add_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Te
 ///
 /// Returns an error when the tenant doesn't exist, when the domain doesn't serve the tenant, or
 /// when the query fails.
-pub async fn remove_domain(id: &str, domain: impl AsRef<str>) -> laravel::Result<Tenant> {
+pub async fn remove_domain(
+    id: impl Into<TenantId>,
+    domain: impl AsRef<str>,
+) -> laravel::Result<Tenant> {
+    let id = id.into();
     let written = domain.as_ref();
     let domain = identify::canonical(written);
-    known(id.to_owned()).await?;
+    known(id.clone()).await?;
     let removed = central(|| async {
         let remove = |domain: &str| {
-            let serving = db::table("domains").filter(col("tenant_id").eq(id));
+            let serving = db::table("domains").filter(col("tenant_id").eq(id.as_str()));
             serving.filter(col("domain").eq(domain)).delete()
         };
         // A row from before Tenantry checked each domain holds the text as it was written. One
@@ -642,8 +654,8 @@ fn served(domain: &str) -> Result<String, Error> {
 }
 
 /// Reads the tenant with the ID `id` after a change, and tells the application about it.
-async fn updated(id: &str) -> laravel::Result<Tenant> {
-    let tenant = known(id.to_owned()).await?;
+async fn updated(id: TenantId) -> laravel::Result<Tenant> {
+    let tenant = known(id).await?;
     let event = TenantUpdated {
         tenant: tenant.clone(),
     };
@@ -659,8 +671,8 @@ async fn updated(id: &str) -> laravel::Result<Tenant> {
 /// # Errors
 ///
 /// Returns an error when the tenant doesn't exist, or when the query fails.
-pub async fn down(id: &str) -> laravel::Result<()> {
-    set_down(id, true).await
+pub async fn down(id: impl Into<TenantId>) -> laravel::Result<()> {
+    set_down(id.into(), true).await
 }
 
 /// Brings the tenant with the ID `id` back from [maintenance](down).
@@ -668,16 +680,16 @@ pub async fn down(id: &str) -> laravel::Result<()> {
 /// # Errors
 ///
 /// Returns an error when the tenant doesn't exist, or when the query fails.
-pub async fn up(id: &str) -> laravel::Result<()> {
-    set_down(id, false).await
+pub async fn up(id: impl Into<TenantId>) -> laravel::Result<()> {
+    set_down(id.into(), false).await
 }
 
-async fn set_down(id: &str, down: bool) -> laravel::Result<()> {
+async fn set_down(id: TenantId, down: bool) -> laravel::Result<()> {
     // MySQL counts no row for an update that changes nothing, so the count can't find the tenant.
-    known(id.to_owned()).await?;
+    known(id.clone()).await?;
     central(|| {
         db::table("tenants")
-            .filter(col("id").eq(id))
+            .filter(col("id").eq(id.as_str()))
             .update(values! { down: down })
     })
     .await?;
@@ -690,7 +702,7 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    let id = Id::new(&tenant.id)?;
+    let id = tenant.id.clone();
 
     Ok(tenant::run_as(id, Some(Arc::new(tenant)), work).await)
 }

@@ -1,5 +1,7 @@
 mod common;
 
+use common::tenant_id;
+
 use laravel::cookie::EncryptCookies;
 use laravel::http::Request;
 use laravel::http::middleware::Throttle;
@@ -7,8 +9,8 @@ use laravel::prelude::*;
 use laravel::session::StartSession;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Resolver, Tenant, TenantryServiceProvider, by, id, require_central, require_tenant, tenant,
-    tenants, throttle,
+    Resolver, Tenant, TenantId, TenantryServiceProvider, by, id, require_central, require_tenant,
+    tenant, tenants, throttle,
 };
 use serde_json::json;
 
@@ -88,7 +90,7 @@ fn app(provider: TenantryServiceProvider) -> Application {
         .refresh_database()
         .seed(async || {
             tenants::create()
-                .id("acme")
+                .id(tenant_id("acme"))
                 .domain("acme.example.com")
                 .domain("acme")
                 .data(json!({ "name": "Acme" }))
@@ -397,6 +399,7 @@ impl Resolver for ByApiKey {
             return Ok(None);
         };
 
+        let tenant = tenant.parse::<TenantId>()?;
         tenants::find_or_fail(tenant).await.map(Some)
     }
 }
@@ -484,7 +487,10 @@ fn with_the_app_url() -> Application {
 
 #[laravel::test(app = with_the_app_url)]
 async fn the_app_url_is_the_central_domain(app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").domain("acme").await?;
+    tenants::create()
+        .id(tenant_id("acme"))
+        .domain("acme")
+        .await?;
 
     app.get("http://portal.test/whoami")
         .await
@@ -499,7 +505,7 @@ async fn the_app_url_is_the_central_domain(app: Application) -> laravel::Result<
 
 #[laravel::test(app = by_domain)]
 async fn a_tenant_that_is_down_gets_a_503(app: Application) -> laravel::Result<()> {
-    tenants::down("acme").await?;
+    tenants::down(tenant_id("acme")).await?;
 
     app.get("http://acme.example.com/whoami")
         .await
@@ -510,10 +516,13 @@ async fn a_tenant_that_is_down_gets_a_503(app: Application) -> laravel::Result<(
     app.get("http://seven.example.com/whoami").await.assert_ok();
     app.get("http://app.test/whoami").await.assert_ok();
     // Jobs and commands still reach the tenant.
-    assert_eq!(laravel_tenantry::run("acme", whoami).await, "acme");
-    assert!(tenants::find_or_fail("acme").await?.down);
+    assert_eq!(
+        laravel_tenantry::run(tenant_id("acme"), whoami).await,
+        "acme"
+    );
+    assert!(tenants::find_or_fail(tenant_id("acme")).await?.down);
 
-    tenants::up("acme").await?;
+    tenants::up(tenant_id("acme")).await?;
 
     app.get("http://acme.example.com/whoami").await.assert_ok();
     Ok(())

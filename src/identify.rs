@@ -10,8 +10,8 @@ use laravel::http::middleware::Throttle;
 use laravel::http::{Next, Request, Response, middleware};
 
 use crate::registry::{self, Tenant};
-use crate::tenant::{self, Id};
-use crate::{Error, Tenancy, central};
+use crate::tenant;
+use crate::{Error, Tenancy, TenantId, central};
 
 /// Finds the tenant that a request is for. [`by`] has a resolver for each usual way. Write one
 /// for any other way, such as a claim of a token:
@@ -31,7 +31,7 @@ use crate::{Error, Tenancy, central};
 ///             return Ok(None);
 ///         };
 ///
-///         tenants::find_or_fail(tenant).await.map(Some)
+///         tenants::find_or_fail(tenant.parse::<laravel_tenantry::TenantId>()?).await.map(Some)
 ///     }
 /// }
 /// ```
@@ -199,8 +199,10 @@ impl Resolver for By {
             None => return Ok(None),
             Some(Named::Domain(domain)) => registry::for_domain(&domain).await?,
             // Text that can't be a tenant ID names no tenant, so it needs no query.
-            Some(Named::Id(id)) if Id::new(&id).is_err() => None,
-            Some(Named::Id(id)) => registry::find(&id).await?,
+            Some(Named::Id(id)) => match TenantId::new(&id) {
+                Ok(id) => registry::find(id).await?,
+                Err(_) => None,
+            },
         };
 
         tenant.map(Some).ok_or_else(|| Error::Unidentified.into())

@@ -1,5 +1,7 @@
 mod common;
 
+use common::tenant_id;
+
 use common::{Note, tenant_migrations};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, seeder, values};
@@ -81,13 +83,13 @@ async fn migrate_builds_the_databases_of_the_tenants_it_names(
         .assert_output_missing("globex");
 
     assert_eq!(run(42, notes).await?, [""; 0]);
-    assert!(run("globex", notes).await.is_err());
+    assert!(run(tenant_id("globex"), notes).await.is_err());
     Ok(())
 }
 
 #[laravel::test(app = app)]
 async fn migrate_without_an_id_migrates_every_tenant(app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
     unbuilt("globex", json!({})).await?;
 
     app.command("tenants:migrate")
@@ -108,7 +110,7 @@ async fn migrate_refuses_a_tenant_that_does_not_exist(app: Application) -> larav
         .assert_error_output_contains("the tenant `007` doesn't exist")
         .assert_output_missing("acme");
 
-    assert!(run("acme", notes).await.is_err());
+    assert!(run(tenant_id("acme"), notes).await.is_err());
     Ok(())
 }
 
@@ -138,11 +140,11 @@ async fn list_shows_the_tenants_and_their_domains(app: Application) -> laravel::
         .assert_error_output_contains("The application has no tenants.");
 
     tenants::create()
-        .id("acme")
+        .id(tenant_id("acme"))
         .domain("acme.test")
         .domain("acme.example.com")
         .await?;
-    tenants::create().id("globex").await?;
+    tenants::create().id(tenant_id("globex")).await?;
 
     app.command("tenants:list")
         .await
@@ -154,23 +156,23 @@ async fn list_shows_the_tenants_and_their_domains(app: Application) -> laravel::
 
 #[laravel::test(app = app)]
 async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
-    tenants::create().id("globex").await?;
-    tenants::create().id("initech").await?;
+    tenants::create().id(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("globex")).await?;
+    tenants::create().id(tenant_id("initech")).await?;
 
     app.command("tenants:seed welcome --tenants=acme,globex")
         .await
         .assert_successful()
         .assert_output_contains("Tenant `acme`: seeded.");
 
-    assert_eq!(run("acme", notes).await?, ["Welcome"]);
-    assert_eq!(run("globex", notes).await?, ["Welcome"]);
-    assert_eq!(run("initech", notes).await?, [""; 0]);
+    assert_eq!(run(tenant_id("acme"), notes).await?, ["Welcome"]);
+    assert_eq!(run(tenant_id("globex"), notes).await?, ["Welcome"]);
+    assert_eq!(run(tenant_id("initech"), notes).await?, [""; 0]);
 
     app.command("tenants:seed welcome")
         .await
         .assert_successful();
-    assert_eq!(run("initech", notes).await?, ["Welcome"]);
+    assert_eq!(run(tenant_id("initech"), notes).await?, ["Welcome"]);
     app.command("tenants:seed missing").await.assert_failed();
     Ok(())
 }
@@ -178,7 +180,7 @@ async fn seed_runs_a_seeder_as_each_tenant(app: Application) -> laravel::Result<
 #[laravel::test(app = in_production)]
 async fn seed_in_production_asks_first_without_force(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
     let question = "Are you sure you want to run this command?";
 
     app.command("tenants:seed welcome")
@@ -186,26 +188,26 @@ async fn seed_in_production_asks_first_without_force(app: Application) -> larave
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("Command cancelled.");
-    assert_eq!(run("acme", notes).await?, [""; 0]);
+    assert_eq!(run(tenant_id("acme"), notes).await?, [""; 0]);
 
     app.command("tenants:seed welcome")
         .expects_confirmation(question, true)
         .await
         .assert_successful();
-    assert_eq!(run("acme", notes).await?, ["Welcome"]);
+    assert_eq!(run(tenant_id("acme"), notes).await?, ["Welcome"]);
 
     // With `--force`, the command asks nothing. A question here would get its default answer, no.
     app.command("tenants:seed welcome --force")
         .await
         .assert_successful();
-    assert_eq!(run("acme", notes).await?, ["Welcome", "Welcome"]);
+    assert_eq!(run(tenant_id("acme"), notes).await?, ["Welcome", "Welcome"]);
     Ok(())
 }
 
 #[laravel::test(app = app)]
 async fn down_and_up_change_the_tenants_that_they_name(app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
-    tenants::create().id("globex").await?;
+    tenants::create().id(tenant_id("acme")).await?;
+    tenants::create().id(tenant_id("globex")).await?;
     let down = async || {
         let tenants = tenants::all().await?;
         Ok::<_, laravel::Error>(tenants.iter().map(|tenant| tenant.down).collect::<Vec<_>>())

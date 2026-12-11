@@ -9,6 +9,8 @@ use laravel::db::{self, Condition, IntoExpr};
 use laravel::event;
 use laravel::queue::{Next, middleware};
 use laravel::task;
+use serde::de::{self, Deserialize, Deserializer};
+use serde::{Serialize, Serializer};
 
 use crate::registry::{self, Tenant, TenantEntered, TenantLeft};
 use crate::{Error, database};
@@ -20,7 +22,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub(crate) enum Scope {
     /// The tenant, with its row when the code that entered the tenant had it.
-    Tenant(Id, Option<Arc<Tenant>>),
+    Tenant(TenantId, Option<Arc<Tenant>>),
     Central,
 }
 
@@ -30,14 +32,37 @@ impl Scope {
     }
 }
 
-/// A tenant's ID. It is text that can name a database, so `007` and `7` are two tenants.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Id(Arc<str>);
+/// A tenant's ID: 1 to 63 letters, digits, `-`, or `_`. It is text that can name a database, so
+/// `007` and `7` are two tenants.
+///
+/// Each function that takes a tenant's ID takes a `TenantId` or an integer. Text becomes a
+/// `TenantId` with `parse`, which checks it once:
+///
+/// ```no_run
+/// # use laravel::model::model;
+/// # #[model]
+/// # pub struct Note { pub id: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel_tenantry::TenantId;
+///
+/// let acme: TenantId = "acme".parse()?;
+/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
+/// let first = laravel_tenantry::run(1, || Note::query().count()).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TenantId(Arc<str>);
 
-impl Id {
+impl TenantId {
     const MAX_LENGTH: usize = 63;
 
-    pub(crate) fn new(text: &str) -> Result<Self, Error> {
+    /// Returns `text` as a tenant's ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidId`] when `text` isn't 1 to 63 letters, digits, `-`, or `_`.
+    pub fn new(text: &str) -> Result<Self, Error> {
         let names_a_database =
             |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
         if text.is_empty() || text.len() > Self::MAX_LENGTH || !text.bytes().all(names_a_database) {
@@ -47,7 +72,9 @@ impl Id {
         Ok(Self(text.into()))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// Returns the ID as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
@@ -59,9 +86,85 @@ impl Id {
     }
 }
 
-impl fmt::Display for Id {
+impl fmt::Display for TenantId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+impl AsRef<str> for TenantId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for TenantId {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for TenantId {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl FromStr for TenantId {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<&str> for TenantId {
+    type Error = Error;
+
+    fn try_from(text: &str) -> Result<Self, Error> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for TenantId {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Self, Error> {
+        Self::new(&text)
+    }
+}
+
+impl From<&Self> for TenantId {
+    fn from(id: &Self) -> Self {
+        id.clone()
+    }
+}
+
+/// An integer is digits with at most a `-` in front, so each one is a tenant's ID.
+macro_rules! from_integers {
+    ($($integer:ty),*) => {$(
+        impl From<$integer> for TenantId {
+            fn from(number: $integer) -> Self {
+                Self(number.to_string().into())
+            }
+        }
+    )*};
+}
+
+from_integers!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+impl Serialize for TenantId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TenantId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::new(&text).map_err(de::Error::custom)
     }
 }
 
@@ -72,7 +175,8 @@ impl fmt::Display for Id {
 /// # #[model]
 /// # pub struct Note { pub id: i64 }
 /// # async fn example() -> laravel::Result<()> {
-/// let notes = laravel_tenantry::run("acme", || Note::query().count()).await?;
+/// let acme: laravel_tenantry::TenantId = "acme".parse()?;
+/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -86,25 +190,15 @@ impl fmt::Display for Id {
 ///
 /// Only work awaited inside `work` runs as the tenant. A task spawned from `work` does not, so
 /// spawn it with [`spawn`].
-///
-/// # Panics
-///
-/// Panics if `tenant` can't be a tenant ID: 1 to 63 letters, digits, `-`, or `_`.
-pub async fn run<T, F, W>(tenant: impl ToString, work: F) -> T
+pub async fn run<T, F, W>(tenant: impl Into<TenantId>, work: F) -> T
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    #[expect(
-        clippy::panic,
-        reason = "documented under `# Panics`: `run` returns the output of the work, not a `Result`"
-    )]
-    let id = Id::new(&tenant.to_string()).unwrap_or_else(|error| panic!("{error}"));
-
-    run_as(id, None, work).await
+    run_as(tenant.into(), None, work).await
 }
 
-pub(crate) async fn run_as<T, F, W>(id: Id, mut tenant: Option<Arc<Tenant>>, work: F) -> T
+pub(crate) async fn run_as<T, F, W>(id: TenantId, mut tenant: Option<Arc<Tenant>>, work: F) -> T
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
@@ -117,7 +211,7 @@ where
         // leaves nothing behind.
         let registered = async {
             if tenant.is_none() {
-                tenant = Some(Arc::new(registry::known(id.to_string()).await?));
+                tenant = Some(Arc::new(registry::known(id.clone()).await?));
             }
             database::register(&id, tenant.as_deref()).await
         };
@@ -138,12 +232,11 @@ where
     let scope = Scope::Tenant(id.clone(), tenant);
 
     enter(scope, connection, || async move {
-        let entered = id.to_string();
-        let mut leaving = Leaving(Some(id));
-        announce(TenantEntered { id: entered }).await;
+        let mut leaving = Leaving(Some(id.clone()));
+        announce(TenantEntered { id }).await;
         let output = work().await;
         if let Some(id) = leaving.0.take() {
-            announce(TenantLeft { id: id.to_string() }).await;
+            announce(TenantLeft { id }).await;
         }
         output
     })
@@ -152,7 +245,7 @@ where
 
 /// Dispatches [`TenantLeft`] for work that ends before its end: a panic, or a request that the
 /// client closes. Nothing can await in a drop, so the listeners run in a task of their own.
-struct Leaving(Option<Id>);
+struct Leaving(Option<TenantId>);
 
 impl Drop for Leaving {
     #[expect(
@@ -167,7 +260,6 @@ impl Drop for Leaving {
             return;
         };
         let connection = database::connection(&id);
-        let id = id.to_string();
         let left = move || enter(scope, connection, || announce(TenantLeft { id }));
 
         // A graceful shutdown waits for background work. It admits none after it starts, so the
@@ -253,7 +345,7 @@ where
 ///
 /// #[derive(Queueable)]
 /// pub struct SendInvoice {
-///     pub tenant_id: String,
+///     pub tenant_id: laravel_tenantry::TenantId,
 ///     pub invoice_id: i64,
 /// }
 ///
@@ -273,8 +365,8 @@ where
 /// Dispatch the job with `tenant_id: laravel_tenantry::id()?`. A model in a field of the job is
 /// read before the middleware runs, so carry the ID of a tenant's model, not the model.
 #[middleware]
-pub async fn in_tenant(next: Next, tenant: String) -> laravel::Result<()> {
-    run_as(Id::new(&tenant)?, None, || next.run()).await
+pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
+    run_as(tenant, None, || next.run()).await
 }
 
 /// Returns `name` as a key of the current tenant, such as `tenant:acme:settings`, for a store
@@ -324,7 +416,7 @@ pub fn path(path: impl AsRef<str>) -> String {
 }
 
 /// The directory that holds the files of the tenant with the ID `id`, on each disk.
-pub(crate) fn directory(id: &Id) -> String {
+pub(crate) fn directory(id: &TenantId) -> String {
     format!("tenants/{id}")
 }
 
@@ -377,7 +469,7 @@ pub fn is(tenant: impl ToString) -> bool {
 ///
 /// ```no_run
 /// # fn example() -> laravel::Result<()> {
-/// let tenant: String = laravel_tenantry::id()?;
+/// let tenant: laravel_tenantry::TenantId = laravel_tenantry::id()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -390,11 +482,11 @@ pub fn id<T: FromStr>() -> laravel::Result<T> {
 
     id.as_str()
         .parse()
-        .map_err(|_| Error::MismatchedId { id: id.to_string() }.into())
+        .map_err(|_| Error::MismatchedId { id }.into())
 }
 
 /// The tenant that the current work runs as.
-pub(crate) fn current() -> Result<Id, Error> {
+pub(crate) fn current() -> Result<TenantId, Error> {
     match Scope::current() {
         Some(Scope::Tenant(id, _)) => Ok(id),
         _ => Err(Error::NoTenant),

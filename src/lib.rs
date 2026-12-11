@@ -60,7 +60,9 @@ pub use self::identify::{Resolver, by, require_central, require_tenant, throttle
 pub use self::registry::{
     Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantLeft, TenantUpdated, tenant,
 };
-pub use self::tenant::{central, channel, id, in_tenant, is, key, path, run, scope, spawn};
+pub use self::tenant::{
+    TenantId, central, channel, id, in_tenant, is, key, path, run, scope, spawn,
+};
 
 /// The tenants that the application knows. They live in the `tenants` and `domains` tables of
 /// the application's own database, which Tenantry's migration creates.
@@ -314,7 +316,7 @@ pub enum Error {
     #[error("the tenant ID `{id}` isn't of the requested type")]
     MismatchedId {
         /// The tenant's ID.
-        id: String,
+        id: TenantId,
     },
     /// A tenant ID can't name a database. The message leaves the ID out, because it can come from
     /// outside the application.
@@ -325,7 +327,7 @@ pub enum Error {
     #[status(404)]
     UnknownTenant {
         /// The ID that names no tenant.
-        id: String,
+        id: TenantId,
     },
     /// A request names a tenant that doesn't exist. The message leaves the name out, because it
     /// comes from outside the application.
@@ -346,7 +348,7 @@ pub enum Error {
     #[status(409)]
     TenantExists {
         /// The ID of the tenant that exists.
-        id: String,
+        id: TenantId,
     },
     /// [`tenants::create`] or [`tenants::add_domain`] got text that can't be the host of a
     /// request, such as a domain with a port or a space.

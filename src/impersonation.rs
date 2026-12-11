@@ -22,12 +22,13 @@
 //! #     #[serde(skip)]
 //! #     pub remember_token: Option<RememberToken>,
 //! # }
-//! use laravel_tenantry::{impersonation, tenants};
+//! use laravel_tenantry::{TenantId, impersonation, tenants};
 //!
 //! /// On the central application: send the admin to the tenant, as the user.
 //! pub async fn store(Params((tenant, user_id)): Params<(String, i64)>) -> laravel::Result<Redirect> {
+//!     let tenant: TenantId = tenant.parse()?;
 //!     let token = impersonation::start(&tenant, user_id, "/dashboard").await?;
-//!     let tenant = tenants::find_or_fail(&tenant).await?;
+//!     let tenant = tenants::find_or_fail(tenant).await?;
 //!
 //!     Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}")).unwrap_or_default()))
 //! }
@@ -48,7 +49,7 @@ use laravel::db::{self, col, values};
 use laravel::str;
 use laravel::time::{Dates, ToSpan};
 
-use crate::{Error, central, registry, tenant};
+use crate::{Error, TenantId, central, registry, tenant};
 
 /// What a token from [`start`] stands for.
 #[derive(Clone, Debug, PartialEq, Eq, db::FromRow)]
@@ -67,11 +68,11 @@ pub struct Impersonation {
 ///
 /// Returns an error when the tenant doesn't exist, or when a query fails.
 pub async fn start(
-    tenant: &str,
+    tenant: impl Into<TenantId>,
     user_id: impl ToString,
     redirect: impl Into<String>,
 ) -> laravel::Result<String> {
-    let tenant = registry::known(tenant.to_owned()).await?;
+    let tenant = registry::known(tenant.into()).await?;
     let token = str::random(64);
     let (user_id, redirect) = (user_id.to_string(), redirect.into());
 
@@ -83,7 +84,7 @@ pub async fn start(
         db::table("tenant_impersonations")
             .insert(values! {
                 token: &token,
-                tenant_id: &tenant.id,
+                tenant_id: tenant.id.as_str(),
                 user_id: user_id,
                 redirect: redirect,
                 expires_at: laravel::now().plus(60.seconds()),

@@ -8,8 +8,7 @@ use laravel::db::Seeders;
 use laravel_database::db::seeders;
 
 use crate::registry::{self, Tenant};
-use crate::tenant::Id;
-use crate::{Error, database};
+use crate::{Error, TenantId, database};
 
 /// Run the pending tenant migrations on the tenants' databases.
 #[derive(clap::Parser)]
@@ -32,7 +31,7 @@ impl Migrate {
 
         let mut outcome = Outcome::default();
         for tenant in &tenants {
-            let ran = database::prepare(&Id::new(&tenant.id)?, Some(tenant)).await;
+            let ran = database::prepare(&tenant.id, Some(tenant)).await;
             outcome.show(
                 console,
                 tenant,
@@ -60,7 +59,7 @@ impl List {
         let rows = tenants.iter().map(|tenant| {
             let status = if tenant.down { "down" } else { "up" };
             [
-                tenant.id.clone(),
+                tenant.id.to_string(),
                 tenant.domains.join(", "),
                 status.to_owned(),
             ]
@@ -155,8 +154,7 @@ async fn chosen(ids: &[String]) -> laravel::Result<Vec<Tenant>> {
 
     let mut tenants = Vec::with_capacity(ids.len());
     for id in ids {
-        Id::new(id)?;
-        tenants.push(registry::known(id.clone()).await?);
+        tenants.push(registry::known(TenantId::new(id)?).await?);
     }
     Ok(tenants)
 }
@@ -174,7 +172,7 @@ impl Outcome {
             Ok(done) => console.line(format!("Tenant `{}`: {done}", tenant.id)),
             Err(error) => {
                 console.error(format!("Tenant `{}`: {error:#}", tenant.id));
-                self.failed.push(tenant.id.clone());
+                self.failed.push(tenant.id.to_string());
             }
         }
     }

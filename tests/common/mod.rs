@@ -12,7 +12,7 @@ use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{Draft, HasMany, Hooks, create, model, row};
 use laravel::testing::prelude::*;
-use laravel_tenantry::TenantryServiceProvider;
+use laravel_tenantry::{TenantId, TenantryServiceProvider};
 
 #[model]
 pub struct User {
@@ -136,6 +136,11 @@ pub fn statements() -> Arc<Mutex<Vec<String>>> {
         move |query| statements.lock().unwrap().push(query.sql.clone())
     });
     statements
+}
+
+/// The tenant's ID that `text` names. A test's IDs are valid, so it panics on one that isn't.
+pub fn tenant_id(text: impl AsRef<str>) -> TenantId {
+    text.as_ref().parse().unwrap()
 }
 
 /// Asserts that each piece of work fails with the given [`laravel_tenantry::Error`].

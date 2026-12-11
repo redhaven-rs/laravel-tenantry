@@ -11,8 +11,8 @@ use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
 use crate::registry::{self, Tenant};
-use crate::tenant::{self, Id, Scope};
-use crate::{Error, Tenancy};
+use crate::tenant::{self, Scope};
+use crate::{Error, Tenancy, TenantId};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
 
@@ -95,7 +95,7 @@ async fn in_one_process<T>(
 
 /// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
 /// database of their own.
-pub(crate) fn connection(id: &Id) -> Option<String> {
+pub(crate) fn connection(id: &TenantId) -> Option<String> {
     central_connection().map(|_| format!("tenant_{id}"))
 }
 
@@ -113,7 +113,7 @@ pub(crate) fn is_registered(connection: &str) -> bool {
 
 /// Registers the connection to the database of tenant `id`, and returns its name. `tenant` is the
 /// tenant's row, when the caller has it.
-pub(crate) async fn register(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<String> {
+pub(crate) async fn register(id: &TenantId, tenant: Option<&Tenant>) -> laravel::Result<String> {
     let config = laravel::config();
     let database = config
         .get::<Tenancy>()
@@ -127,7 +127,7 @@ pub(crate) async fn register(id: &Id, tenant: Option<&Tenant>) -> laravel::Resul
 
     let mut connection = match (&database.connection, tenant) {
         (Some(resolve), Some(tenant)) => resolve(tenant),
-        (Some(resolve), None) => resolve(&registry::known(id.to_string()).await?),
+        (Some(resolve), None) => resolve(&registry::known(id.clone()).await?),
         (None, _) => {
             let central = manager.configuration(&config.database.default)?;
             let database_name = format!("{}{id}", database.prefix);
@@ -285,11 +285,11 @@ fn path_of(location: &str) -> Option<usize> {
 /// # Errors
 ///
 /// Returns an error when the application has no
-/// [tenant database](crate::TenantryServiceProvider::tenant_database), when `tenant` can't be a
-/// tenant ID, when the tenant doesn't exist, or when a migration fails. A tenant migration that
+/// [tenant database](crate::TenantryServiceProvider::tenant_database), when the tenant doesn't
+/// exist, or when a migration fails. A tenant migration that
 /// calls it gets an error, because one tenant's migrations run at a time.
-pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
-    let id = Id::new(&tenant.to_string())?;
+pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
+    let id = tenant.into();
     if central_connection().is_none() {
         return Err(Error::NoTenantDatabase.into());
     }
@@ -297,7 +297,7 @@ pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
     // the tenant before the table has it.
     let tenant = match Scope::current() {
         Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
-        _ => Arc::new(registry::known(id.to_string()).await?),
+        _ => Arc::new(registry::known(id.clone()).await?),
     };
 
     prepare(&id, Some(&tenant)).await
@@ -305,7 +305,7 @@ pub async fn migrate(tenant: impl ToString) -> laravel::Result<usize> {
 
 /// Creates the database of tenant `id` when its server doesn't have it, and runs the pending
 /// tenant migrations on it.
-pub(crate) async fn prepare(id: &Id, tenant: Option<&Tenant>) -> laravel::Result<usize> {
+pub(crate) async fn prepare(id: &TenantId, tenant: Option<&Tenant>) -> laravel::Result<usize> {
     // A migration that runs the migrations would run itself.
     if MIGRATING.try_with(|()| ()).is_ok() {
         return Err(Error::MigratesInMigration.into());
@@ -413,7 +413,7 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
 /// Drops the database of tenant `id`, and forgets its connection. On SQLite, other processes can
 /// hold a connection to the file, and a new file would leave them on the old one. So the file
 /// stays, and its tables are dropped.
-pub(crate) async fn destroy(id: &Id, tenant: &Tenant) -> laravel::Result<()> {
+pub(crate) async fn destroy(id: &TenantId, tenant: &Tenant) -> laravel::Result<()> {
     if central_connection().is_none() {
         return Ok(());
     }
