@@ -256,3 +256,48 @@ fn jobs_and_workflow_runs_stay_in_the_central_database(_app: Application) {
 fn jobs_follow_the_default_connection_without_a_tenant_database(_app: Application) {
     assert!(infrastructure_connections().iter().all(Option::is_none));
 }
+
+/// Each tenant uses typed options for the application's own database, not a URL.
+fn with_typed_options() -> Application {
+    use laravel::config::database::Source;
+    use laravel::db::sqlx::{mysql, postgres, sqlite};
+    use std::str::FromStr;
+
+    let typed = |_: &laravel_tenantry::Tenant| {
+        let mut connection = db::manager()
+            .configuration("app")
+            .expect("the application's connection");
+        let Source::Url(url) = connection.source.clone() else {
+            return connection;
+        };
+        let mysql = |url: &str| mysql::MySqlConnectOptions::from_str(url).expect("a MySQL URL");
+        connection.source = match url.split_once(':').map(|(scheme, _)| scheme) {
+            Some("postgres" | "postgresql") => Source::Postgres(
+                postgres::PgConnectOptions::from_str(&url).expect("a PostgreSQL URL"),
+            ),
+            Some("mysql") => Source::MySql(mysql(&url)),
+            Some("mariadb") => Source::MariaDb(mysql(&url.replacen("mariadb", "mysql", 1))),
+            _ => {
+                Source::Sqlite(sqlite::SqliteConnectOptions::from_str(&url).expect("a SQLite URL"))
+            }
+        };
+        connection
+    };
+    common::with_provider(
+        TenantryServiceProvider::new()
+            .tenant_database(common::tenant_migrations())
+            .tenant_connection(typed),
+    )
+}
+
+#[laravel::test(app = with_typed_options)]
+async fn a_tenant_whose_connection_isnt_a_url_uses_its_database_as_it_is(
+    _app: Application,
+) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+    assert_eq!(migrate(tenant_id("acme")).await?, 0);
+
+    run(tenant_id("acme"), || create!(Note { body: "Buy anvils" })).await?;
+    assert_eq!(run(tenant_id("acme"), bodies).await?, ["Buy anvils"]);
+    Ok(())
+}
