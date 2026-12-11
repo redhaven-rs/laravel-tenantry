@@ -60,7 +60,6 @@ pub async fn tenant() -> laravel::Result<Tenant> {
     }
 }
 
-/// The tenant with the ID `id`, which must exist.
 pub(crate) async fn known(id: TenantId) -> laravel::Result<Tenant> {
     match find(&id).await? {
         Some(tenant) => Ok(tenant),
@@ -107,7 +106,6 @@ pub async fn for_domain(domain: &str) -> laravel::Result<Option<Tenant>> {
     for_host(&Host::of_request(domain)).await
 }
 
-/// The tenant whose domains hold `host`.
 pub(crate) async fn for_host(host: &Host) -> laravel::Result<Option<Tenant>> {
     let served = db::table("domains")
         .select(["tenant_id"])
@@ -125,7 +123,6 @@ struct Row {
     domain: Option<String>,
 }
 
-/// Reads the tenants that match `filter`, each with its domains, in one query.
 async fn load(filter: Option<Condition>) -> laravel::Result<Vec<Tenant>> {
     let rows = central(|| {
         db::table("tenants")
@@ -275,13 +272,7 @@ tokio::task_local! {
     static BUILDING: TenantId;
 }
 
-/// Builds the database of `tenant`, then writes its rows. The rows come last, so no other work
-/// sees the tenant before its tables exist, and a build that ends before its end keeps no tenant.
-///
-/// `generated` says that the ID is a new UUID. Then only this build can have made the database,
-/// so a build that fails drops it. An ID that the application chose can be in another process's
-/// build at the same moment, so that database stays.
-async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel::Result<()> {
+async fn build(tenant: &Tenant, connection: String, a_new_uuid: bool) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
@@ -298,7 +289,7 @@ async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel:
     match &built {
         Err(error) if !exists(error) => {
             let dropped = database::destroy(unlocked, tenant, async { Ok(()) });
-            if generated && let Err(error) = dropped.await {
+            if a_new_uuid && let Err(error) = dropped.await {
                 laravel::report(error);
             }
         }
@@ -308,8 +299,6 @@ async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel:
     built
 }
 
-/// Forgets the connection of a tenant that `create` builds, unless the tenant gets its rows.
-/// Only a tenant in the `tenants` table has a connection.
 struct Unbuilt(Option<String>);
 
 impl Drop for Unbuilt {
@@ -320,7 +309,6 @@ impl Drop for Unbuilt {
     }
 }
 
-/// Writes the rows of `tenant`. The keys of the tables refuse an ID or a domain in use.
 async fn write(tenant: &Tenant) -> laravel::Result<()> {
     let written = central(|| {
         db::transaction(async |_| {
@@ -345,7 +333,6 @@ async fn write(tenant: &Tenant) -> laravel::Result<()> {
     written
 }
 
-/// Returns an error when the ID of `tenant`, or one of its domains, is in use.
 async fn free(tenant: &Tenant) -> laravel::Result<()> {
     if db::table("tenants")
         .filter(col("id").eq(tenant.id.as_str()))
@@ -368,7 +355,6 @@ async fn free(tenant: &Tenant) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Removes the rows of the tenant with the ID `id`, and returns whether the tenant had a row.
 async fn remove(id: &TenantId) -> laravel::Result<bool> {
     db::transaction(async |_| {
         for table in ["domains", "tenant_impersonations"] {
@@ -422,8 +408,6 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     TenantDeleted { tenant }.dispatch().await
 }
 
-/// Deletes the directory of the tenant from each disk. A disk that fails doesn't keep the
-/// directory on the other disks.
 async fn delete_files(id: &TenantId) -> laravel::Result<()> {
     let directory = tenant::directory(id);
     let mut deleted = Ok(());
@@ -562,9 +546,6 @@ pub async fn remove_domain(
     updated(id).await
 }
 
-/// Returns `domain` as the `domains` table holds a domain that serves a tenant. The domain must
-/// be text that the host of a request can be. A central domain can't serve a tenant, because
-/// identification gives it to the application itself.
 fn served(domain: &str) -> Result<Host, Error> {
     let domain = Host::written(domain);
     if !domain.is_a_name() {
@@ -581,7 +562,6 @@ fn served(domain: &str) -> Result<Host, Error> {
     Ok(domain)
 }
 
-/// Reads the tenant with the ID `id` after a change, and tells the application about it.
 async fn updated(id: TenantId) -> laravel::Result<Tenant> {
     let tenant = known(id).await?;
     let event = TenantUpdated {
@@ -653,8 +633,6 @@ where
     run_as(tenant.into(), None, work).await
 }
 
-/// Runs `work` as the tenant with the ID `id`. `tenant` is the tenant's row, when the caller has
-/// it.
 pub(crate) async fn run_as<T, F, W>(id: TenantId, mut tenant: Option<Arc<Tenant>>, work: F) -> T
 where
     F: FnOnce() -> W,
@@ -679,7 +657,6 @@ where
     tenant::within(id, tenant, work).await
 }
 
-/// Runs `work` as `tenant`, which the caller already read, so that [`tenant`] needs no query.
 pub(crate) async fn run_read<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
 where
     F: FnOnce() -> W,
@@ -755,10 +732,6 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
     prepare(&tenant).await
 }
 
-/// Runs the pending tenant migrations of `tenant`, which the caller read. A delete that ends
-/// first leaves no database, so then the migrations don't run, and it returns
-/// [`Error::UnknownTenant`]. Inside the create of `tenant`, such as in a listener, it reads no
-/// row, as the create doesn't: the create writes the row after the build.
 pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
     let building = BUILDING.try_with(|id| *id == tenant.id) == Ok(true);
     let still_known = async {

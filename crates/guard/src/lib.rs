@@ -123,15 +123,12 @@ pub struct Stopped {
     pub column: String,
 }
 
-/// What a statement did wrong, and the tenant table that it did it to.
 type Stop<'a> = (Violation, &'a TenantTable);
 
 /// Checks each statement against the tenant tables.
 pub struct Guard {
     tables: Vec<TenantTable>,
-    /// The places in the code that inserted into a tenant table on MySQL, with the position of
-    /// the table.
-    inserts: Mutex<HashMap<&'static Location<'static>, usize>>,
+    mysql_inserts: Mutex<HashMap<&'static Location<'static>, usize>>,
 }
 
 impl Guard {
@@ -140,7 +137,7 @@ impl Guard {
     pub fn new(tables: Vec<TenantTable>) -> Self {
         Self {
             tables,
-            inserts: Mutex::default(),
+            mysql_inserts: Mutex::default(),
         }
     }
 
@@ -155,7 +152,11 @@ impl Guard {
         sql: &str,
         location: &'static Location<'static>,
     ) -> Result<(), Stopped> {
-        let inserts = || self.inserts.lock().unwrap_or_else(PoisonError::into_inner);
+        let inserts = || {
+            self.mysql_inserts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         let created = match driver {
             Driver::MySql => inserts()
                 .get(location)
@@ -176,8 +177,6 @@ impl Guard {
         }
     }
 
-    /// Checks `sql`, and returns the position of the tenant table that it inserts into. `created`
-    /// is the tenant table whose new row the statement can read back by its key.
     fn inspect<'a>(
         &'a self,
         driver: Driver,
@@ -215,15 +214,11 @@ impl Guard {
 
 struct Checker<'a> {
     tables: &'a [TenantTable],
-    /// The first tenant table the statement's text names.
     named: &'a TenantTable,
-    /// The tenant table whose new row the statement can read back by its key.
     created: Option<&'a TenantTable>,
-    /// The position of the tenant table that the statement inserts into.
     inserted: Option<usize>,
 }
 
-/// A table in a `from` clause, with the conditions of the join that brought it in.
 struct Source<'a> {
     name: &'a ObjectName,
     alias: Option<&'a Ident>,
@@ -299,11 +294,6 @@ impl<'a> Checker<'a> {
         )
     }
 
-    /// Checks that each tenant table in `from` has a condition that pins its tenant column to a
-    /// value, and that `selection` or the table's own join ANDs at its top level.
-    ///
-    /// A write to one row by its key passes without it, because that is how a model that was
-    /// already read saves and deletes itself. So does the read of a new row of `created`.
     fn scoped<'s>(
         &self,
         from: impl IntoIterator<Item = &'s TableWithJoins>,
@@ -345,8 +335,6 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Adds the tables of `table` and its joins to `sources`, and counts every other source, such as a
-/// subquery, in `others`.
 fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others: &mut usize) {
     let mut add = |factor: &'a TableFactor, on| match factor {
         TableFactor::Table { name, alias, .. } => sources.push(Source {
@@ -372,7 +360,6 @@ fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others:
     }
 }
 
-/// The conditions that `expr` ANDs together at its top level.
 fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 'a> {
     match expr {
         None => Box::new(std::iter::empty()),
@@ -386,7 +373,6 @@ fn conjuncts<'a>(expr: Option<&'a Expr>) -> Box<dyn Iterator<Item = &'a Expr> + 
     }
 }
 
-/// Whether `condition` compares `source`'s `column` with a value for equality.
 fn pins(condition: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
     let Expr::BinaryOp {
         left,
@@ -403,8 +389,6 @@ fn pins(condition: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool
         })
 }
 
-/// Whether `expr` is `source`'s `column`. An unqualified column counts only when `source` is the
-/// only source of its query.
 fn refers(expr: &Expr, column: &str, source: &Source<'_>, sole: bool) -> bool {
     let (qualifiers, name) = match expr {
         Expr::Identifier(name) => (&[][..], name),
@@ -458,7 +442,6 @@ mod tests {
         Guard::new(vec![projects])
     }
 
-    /// Checks `sql` as it is, and again on a table that names its own columns.
     fn stopped(driver: Driver, sql: &str) -> bool {
         let stopped = Guard::new(vec!["projects".into()])
             .inspect(driver, sql, None)
@@ -688,7 +671,6 @@ mod tests {
         ));
     }
 
-    /// Statements from a grammar whose verdict the test knows, and text from no grammar at all.
     mod generated {
         use proptest::prelude::*;
 
@@ -701,7 +683,6 @@ mod tests {
             Driver::MariaDb,
         ];
 
-        /// How a condition names the table of its column.
         #[derive(Clone, Copy, Debug)]
         enum Qualifier {
             None,
@@ -711,7 +692,6 @@ mod tests {
         }
 
         impl Qualifier {
-            /// Whether a column with this qualifier is a column of the statement's one table.
             fn refers(self, alias: bool) -> bool {
                 match self {
                     Self::None => true,
@@ -729,7 +709,6 @@ mod tests {
             Placeholder,
         }
 
-        /// Conditions that compare a column without pinning it to a value.
         const LOOSE: [&str; 10] = [
             "{q}tenant_id <> {v}",
             "{q}tenant_id > {v}",
@@ -745,9 +724,7 @@ mod tests {
 
         #[derive(Clone, Copy, Debug)]
         enum Atom {
-            /// The tenant column equals a value.
             Tenant(Qualifier, Value, bool),
-            /// The key equals a value.
             Key(Qualifier, Value, bool),
             Loose(usize, Qualifier, Value),
         }
@@ -762,7 +739,6 @@ mod tests {
         }
 
         impl Condition {
-            /// The conditions that the condition ANDs together at its top level.
             fn conjuncts(&self) -> Vec<&Self> {
                 match self {
                     Self::Nested(inner) => inner.conjuncts(),
@@ -790,7 +766,6 @@ mod tests {
         }
 
         impl Statement {
-            /// Whether the guard should let the statement through.
             fn passes(&self) -> bool {
                 let (write, alias) = match &self.kind {
                     _ if !self.tenant => return true,
@@ -975,7 +950,6 @@ mod tests {
                 })
         }
 
-        /// Checks `sql` on each driver. Only text that names the tenant table is stopped.
         fn on_each_driver(sql: &str) -> Result<(), TestCaseError> {
             let guard = Guard::new(vec!["projects".into()]);
             let named = sql.to_ascii_lowercase().contains("projects");
@@ -986,7 +960,6 @@ mod tests {
             Ok(())
         }
 
-        /// Words of SQL, in any order.
         fn words() -> impl Strategy<Value = String> {
             const WORDS: [&str; 40] = [
                 "select",

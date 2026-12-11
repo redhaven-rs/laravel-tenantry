@@ -54,7 +54,7 @@ const SURFACES: [(&str, &[&str], &str); 5] = [
 
 /// The doc lines on items that aren't `pub`. Rustdoc shows none of them, so each is a comment. The
 /// count only goes down.
-const PRIVATE_DOCS: usize = 131;
+const PRIVATE_DOCS: usize = 73;
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
