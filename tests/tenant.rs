@@ -3,6 +3,7 @@ mod common;
 use common::tenant_id;
 
 use common::{Project, User, assert_stopped, names, seed};
+use laravel::db::values;
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::create;
@@ -363,12 +364,21 @@ async fn the_migrations_of_a_tenant_run_as_the_tenant(_app: Application) -> lara
     Ok(())
 }
 
+/// What the listener's migrate of each tenant returned.
+static RELISTENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn with_a_listener_that_migrates() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
     common::configure()
         .with_events(|events, _| {
             events.listen(async |event: Event<TenantEntered>| {
-                laravel_tenantry::migrate(&event.id).await.map(drop)
+                let migrated = laravel_tenantry::migrate(&event.id).await;
+                let result = migrated.as_ref().map(drop).map_err(ToString::to_string);
+                RELISTENED
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}: {result:?}", event.id));
+                migrated.map(drop)
             });
         })
         .with_providers(|providers| {
@@ -385,6 +395,7 @@ async fn a_listener_can_migrate_the_tenant_that_work_enters(_app: Application) {
 
     let relisten = created.expect("the migrations wait for themselves");
     assert_eq!(relisten.unwrap().id, "relisten");
+    assert_eq!(*RELISTENED.lock().unwrap(), ["relisten: Ok(())"]);
 }
 
 fn with_a_listener_that_creates() -> Application {
@@ -433,7 +444,7 @@ async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Resu
     assert!(
         error
             .to_string()
-            .contains("one tenant's migrations run at a time"),
+            .contains("the migrations hold the lock on their tenant's database"),
         "{error}"
     );
     assert_eq!(tenants::find(tenant_id("migrating")).await?, None);
@@ -442,6 +453,27 @@ async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Resu
             .connection("tenant_migrating")
             .is_err()
     );
+    Ok(())
+}
+
+laravel::db::migrations!(fn migrations_that_delete = "tests/migrations/deleting");
+
+fn with_a_migration_that_deletes() -> Application {
+    let provider = TenantryServiceProvider::new().tenant_database(migrations_that_delete());
+    common::with_provider(provider)
+}
+
+/// Work that held the lock on one tenant's database and waited for another's could wait for a
+/// process that waits for it. Inside a lock, only a tenant's migrations run.
+#[laravel::test(app = with_a_migration_that_deletes)]
+async fn a_migration_cannot_delete_a_tenant(_app: Application) -> laravel::Result<()> {
+    let id = tenant_id("deleting");
+    let row = values! { id: id.as_str(), data: &json!({}) };
+    central(|| laravel::db::table("tenants").insert(row)).await?;
+
+    assert_stopped!(Error::MigratesInMigration, [laravel_tenantry::migrate(&id)]);
+    let tenant = tenants::find(&id).await?.expect("the tenant stays");
+    assert!(!tenant.down);
     Ok(())
 }
 

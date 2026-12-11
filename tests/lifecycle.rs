@@ -1,10 +1,13 @@
-//! A model of one tenant's life cycle in two processes: its create, work as the tenant, its
+//! A model of a tenant's life cycle in two processes: its create, work as the tenant, its
 //! migrations, and its delete. Stateright checks the properties in each order of their steps.
 //!
 //! A step is the code of one task between two `.await`s, so a step runs whole. The doc of each
 //! step names the functions that it models, and `tests/architecture.rs` checks that they exist.
-//! The tenant has an ID that the application chose, because two creates of a new UUID never meet.
+//! A tenant has an ID that the application chose, because two creates of a new UUID never meet.
 //! The model is of production: in the `testing` environment, `database::destroy` drops nothing.
+//!
+//! Most scenarios have one tenant. A second tenant is there for a listener of `TenantEntered`
+//! that migrates it, while its own migrate in the other process waits for the first tenant.
 
 use stateright::{Checker, Model, Property};
 
@@ -19,7 +22,7 @@ enum Driver {
     Server,
 }
 
-/// What the tenant's database holds.
+/// What a tenant's database holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Database {
     Absent,
@@ -43,12 +46,20 @@ enum Op {
 /// The step that a task takes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Step {
-    /// `database::one_at_a_time`: waits for the lock of the process.
+    /// A listener's migrate, before its event.
+    Idle,
+    /// `database::one_at_a_time`: waits for the lock of the process. A listener's migrate has it
+    /// from the task that dispatched the event.
     Lock,
     /// `registry::free`: the ID must have no row. Then `database::register`.
     Free,
     /// `registry::known`: the tenant must have a row. Then `database::register`.
     Known,
+    /// `tenant::within` in `database::prepare`: dispatches `TenantEntered`, whose listener starts
+    /// its migrate.
+    Enter,
+    /// `tenant::within`: waits for the listener to end. A listener that fails is reported.
+    Listen,
     /// `database::in_one_process`: waits for the lock of the database.
     LockDatabase,
     /// `registry::prepare`: inside the lock, the tenant must still have a row.
@@ -80,40 +91,57 @@ enum Step {
 struct Task {
     process: usize,
     op: Op,
+    tenant: usize,
     step: Step,
     /// Whether the read of the migrations found some pending.
     pending: bool,
+    /// The task of the listener's migrate, which `Enter` starts.
+    listener: Option<usize>,
+    /// The task whose event started this listener's migrate.
+    caller: Option<usize>,
 }
 
+/// What the model keeps of one tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each is one fact of the tenant"
 )]
-struct State {
+struct Tenant {
     /// The tenant's row in the `tenants` table.
     row: bool,
     down: bool,
     database: Database,
     /// The task that holds the lock of the database.
     database_lock: Option<usize>,
-    /// For each process, the task that holds its lock.
-    process_lock: [Option<usize>; PROCESSES],
     /// For each process, whether it has the tenant's connection.
     registered: [bool; PROCESSES],
-    tasks: Vec<Task>,
     /// A migration ran on a database that already had it.
     migrated_twice: bool,
     /// A delete returned, and no create has used the ID since.
     deleted: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct State {
+    tenants: Vec<Tenant>,
+    /// For each process, the task that holds its lock.
+    process_lock: [Option<usize>; PROCESSES],
+    tasks: Vec<Task>,
+}
+
 impl State {
     fn can_step(&self, task: &Task) -> bool {
         match task.step {
-            Step::Lock => self.process_lock[task.process].is_none(),
-            Step::LockDatabase => self.database_lock.is_none(),
-            Step::Done { .. } => false,
+            Step::Lock => {
+                let holder = self.process_lock[task.process];
+                holder.is_none() || holder == task.caller
+            }
+            Step::LockDatabase => self.tenants[task.tenant].database_lock.is_none(),
+            Step::Listen => task
+                .listener
+                .is_some_and(|listener| self.tasks[listener].is_finished()),
+            Step::Idle | Step::Done { .. } => false,
             _ => true,
         }
     }
@@ -121,15 +149,15 @@ impl State {
     /// Ends task `index`. It lets go of its locks, and a create that fails forgets its connection.
     fn finish(&mut self, index: usize, ok: bool) {
         let task = &self.tasks[index];
-        let process = task.process;
+        let (process, tenant) = (task.process, task.tenant);
         if !ok && task.op == Op::Create && task.step != Step::Free {
-            self.registered[process] = false;
+            self.tenants[tenant].registered[process] = false;
         }
         if self.process_lock[process] == Some(index) {
             self.process_lock[process] = None;
         }
-        if self.database_lock == Some(index) {
-            self.database_lock = None;
+        if self.tenants[tenant].database_lock == Some(index) {
+            self.tenants[tenant].database_lock = None;
         }
         self.tasks[index].step = Step::Done { ok };
     }
@@ -138,6 +166,21 @@ impl State {
     fn succeeded(&self, op: Op) -> bool {
         let succeeded = |task: &Task| task.op == op && task.step == Step::Done { ok: true };
         self.tasks.iter().any(succeeded)
+    }
+}
+
+impl Task {
+    /// Whether the task ended, or is a listener's migrate whose event never came.
+    fn is_finished(&self) -> bool {
+        matches!(self.step, Step::Idle | Step::Done { .. })
+    }
+
+    /// The step after the checks of a create or a migrate.
+    fn entered(&self) -> Step {
+        match self.listener {
+            Some(_) => Step::Enter,
+            None => Step::LockDatabase,
+        }
     }
 }
 
@@ -150,12 +193,32 @@ struct Action {
     step: Step,
 }
 
+/// A task to start: its process, its work, its tenant, and the tenant that a listener of its
+/// `TenantEntered` migrates.
+#[derive(Clone, Copy)]
+struct Work {
+    process: usize,
+    op: Op,
+    tenant: usize,
+    listener_migrates: Option<usize>,
+}
+
+impl From<(usize, Op)> for Work {
+    fn from((process, op): (usize, Op)) -> Self {
+        Self {
+            process,
+            op,
+            tenant: 0,
+            listener_migrates: None,
+        }
+    }
+}
+
 struct Lifecycle {
     driver: Driver,
-    /// Whether the tenant exists, migrated, before the tasks start.
+    /// Whether each tenant exists, migrated, before the tasks start.
     exists: bool,
-    /// The process and the work of each task.
-    tasks: Vec<(usize, Op)>,
+    tasks: Vec<Work>,
 }
 
 impl Lifecycle {
@@ -174,6 +237,14 @@ impl Lifecycle {
             Driver::Server => Step::CreateDatabase,
         }
     }
+
+    fn tenants(&self) -> usize {
+        let tenants = self.tasks.iter().flat_map(|work| {
+            let migrated = work.listener_migrates;
+            std::iter::once(work.tenant).chain(migrated)
+        });
+        tenants.max().map_or(1, |last| last + 1)
+    }
 }
 
 impl Model for Lifecycle {
@@ -181,44 +252,65 @@ impl Model for Lifecycle {
     type Action = Action;
 
     fn init_states(&self) -> Vec<State> {
-        let tasks: Vec<Task> = self
-            .tasks
-            .iter()
-            .map(|&(process, op)| Task {
-                process,
+        let mut tasks = Vec::new();
+        for work in &self.tasks {
+            let start = |op, tenant, step| Task {
+                process: work.process,
                 op,
-                step: match op {
+                tenant,
+                step,
+                pending: false,
+                listener: None,
+                caller: None,
+            };
+            let index = tasks.len();
+            tasks.push(start(
+                work.op,
+                work.tenant,
+                match work.op {
                     Op::Create => Step::Lock,
                     Op::Run => Step::Start,
                     Op::Migrate | Op::Delete => Step::Known,
                 },
-                pending: false,
-            })
-            .collect();
+            ));
+            if let Some(tenant) = work.listener_migrates {
+                tasks[index].listener = Some(index + 1);
+                tasks.push(Task {
+                    caller: Some(index),
+                    ..start(Op::Migrate, tenant, Step::Idle)
+                });
+            }
+        }
         let database = if self.exists {
             Database::Migrated
         } else {
             Database::Absent
         };
-        // Each process can have the connection from earlier work, or not.
-        let registered = if self.exists {
-            vec![[false, false], [true, false], [false, true], [true, true]]
+        // Each process can have each tenant's connection from earlier work, or not.
+        let tenants = self.tenants();
+        let assignments = if self.exists {
+            1 << (PROCESSES * tenants)
         } else {
-            vec![[false, false]]
+            1
         };
 
-        registered
-            .into_iter()
-            .map(|registered| State {
-                row: self.exists,
-                down: false,
-                database,
-                database_lock: None,
+        (0..assignments)
+            .map(|bits: usize| State {
+                tenants: (0..tenants)
+                    .map(|tenant| Tenant {
+                        row: self.exists,
+                        down: false,
+                        database,
+                        database_lock: None,
+                        registered: std::array::from_fn(|process| {
+                            bits >> (tenant * PROCESSES + process) & 1 == 1
+                        }),
+                        migrated_twice: false,
+                        deleted: false,
+                    })
+                    .collect(),
                 process_lock: [None; PROCESSES],
-                registered,
                 tasks: tasks.clone(),
-                migrated_twice: false,
-                deleted: false,
             })
             .collect()
     }
@@ -245,23 +337,25 @@ impl Model for Lifecycle {
             op,
             step,
         } = action;
+        let task = state.tasks[index].clone();
+        let tenant = &mut state.tenants[task.tenant];
         let mut next = step;
 
         match step {
             Step::Lock => {
-                state.process_lock[process] = Some(index);
+                state.process_lock[process].get_or_insert(index);
                 next = match op {
                     Op::Create => Step::Free,
-                    _ => Step::LockDatabase,
+                    _ => task.entered(),
                 };
             }
-            Step::Free if state.row => state.finish(index, false),
+            Step::Free if tenant.row => state.finish(index, false),
             Step::Free => {
-                state.registered[process] = true;
-                state.deleted = false;
-                next = Step::LockDatabase;
+                tenant.registered[process] = true;
+                tenant.deleted = false;
+                next = task.entered();
             }
-            Step::Known if !state.row && op != Op::Run => state.finish(index, false),
+            Step::Known if !tenant.row && op != Op::Run => state.finish(index, false),
             Step::Known => {
                 next = match op {
                     Op::Delete => Step::Down,
@@ -269,45 +363,53 @@ impl Model for Lifecycle {
                     _ => Step::Work,
                 };
                 if op != Op::Delete {
-                    state.registered[process] |= state.row;
+                    tenant.registered[process] |= tenant.row;
                 }
             }
+            Step::Enter => {
+                if let Some(listener) = task.listener {
+                    state.tasks[listener].step = Step::Known;
+                }
+                next = Step::Listen;
+            }
+            Step::Listen => next = Step::LockDatabase,
             Step::LockDatabase => {
-                state.database_lock = Some(index);
+                tenant.database_lock = Some(index);
                 next = match op {
                     Op::Migrate => Step::Recheck,
                     Op::Delete => Step::Drop,
                     _ => self.build(),
                 };
             }
-            Step::Recheck | Step::Down if !state.row => state.finish(index, false),
+            Step::Recheck | Step::Down if !tenant.row => state.finish(index, false),
             Step::Recheck => next = self.build(),
             Step::CreateDatabase => {
-                state.database = state.database.max(Database::Empty);
+                tenant.database = tenant.database.max(Database::Empty);
                 next = Step::ReadMigrations;
             }
             Step::ReadMigrations => {
-                if state.database == Database::Absent && self.driver == Driver::Server {
+                if tenant.database == Database::Absent && self.driver == Driver::Server {
                     state.finish(index, false);
                 } else {
                     // SQLite makes the file of a database that it opens.
-                    state.tasks[index].pending = state.database != Database::Migrated;
-                    state.database = state.database.max(Database::Empty);
+                    let pending = tenant.database != Database::Migrated;
+                    tenant.database = tenant.database.max(Database::Empty);
+                    state.tasks[index].pending = pending;
                     next = Step::RunMigrations;
                 }
             }
             Step::RunMigrations => {
-                let pending = state.tasks[index].pending;
-                if pending && state.database == Database::Migrated {
-                    state.migrated_twice = true;
+                let pending = task.pending;
+                if pending && tenant.database == Database::Migrated {
+                    tenant.migrated_twice = true;
                 }
-                if pending && state.database != Database::Empty {
+                if pending && tenant.database != Database::Empty {
                     state.finish(index, false);
                 } else {
                     if pending {
-                        state.database = Database::Migrated;
+                        tenant.database = Database::Migrated;
                     }
-                    state.database_lock = None;
+                    tenant.database_lock = None;
                     match op {
                         Op::Create => next = Step::Write,
                         _ => state.finish(index, true),
@@ -315,38 +417,38 @@ impl Model for Lifecycle {
                 }
             }
             Step::Write => {
-                let ok = !state.row;
-                state.row = true;
+                let ok = !tenant.row;
+                tenant.row = true;
                 state.finish(index, ok);
             }
             Step::Start => {
-                next = if state.registered[process] {
+                next = if tenant.registered[process] {
                     Step::Work
                 } else {
                     Step::Known
                 };
             }
             Step::Work => {
-                let ok = state.registered[process] && state.database == Database::Migrated;
+                let ok = tenant.registered[process] && tenant.database == Database::Migrated;
                 state.finish(index, ok);
             }
             Step::Down => {
-                state.down = true;
-                state.registered[process] = false;
+                tenant.down = true;
+                tenant.registered[process] = false;
                 next = Step::LockDatabase;
             }
             Step::Drop => {
-                state.database = state.database.min(self.dropped());
+                tenant.database = tenant.database.min(self.dropped());
                 next = Step::Remove;
             }
             Step::Remove => {
-                let ok = state.row;
-                state.row = false;
-                state.down = false;
-                state.deleted |= ok;
+                let ok = tenant.row;
+                tenant.row = false;
+                tenant.down = false;
+                tenant.deleted |= ok;
                 state.finish(index, ok);
             }
-            Step::Done { .. } => return None,
+            Step::Idle | Step::Done { .. } => return None,
         }
         if !matches!(state.tasks[index].step, Step::Done { .. }) {
             state.tasks[index].step = next;
@@ -358,21 +460,24 @@ impl Model for Lifecycle {
     fn properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
             Property::<Self>::always("a tenant that is up has its tables", |_, state| {
-                !state.row || state.down || state.database == Database::Migrated
+                let up_without_tables = |tenant: &Tenant| {
+                    tenant.row && !tenant.down && tenant.database != Database::Migrated
+                };
+                !state.tenants.iter().any(up_without_tables)
             }),
             Property::<Self>::always("a migration runs once on a database", |_, state| {
-                !state.migrated_twice
+                !state.tenants.iter().any(|tenant| tenant.migrated_twice)
             }),
             Property::<Self>::always("a deleted tenant keeps no database", |model, state| {
-                !state.deleted || state.database <= model.dropped()
+                let kept = |tenant: &Tenant| tenant.deleted && tenant.database > model.dropped();
+                !state.tenants.iter().any(kept)
             }),
             Property::<Self>::always("each task can finish", |_, state| {
-                let finished = |task: &Task| matches!(task.step, Step::Done { .. });
                 let can_step = |task: &Task| state.can_step(task);
-                state.tasks.iter().all(finished) || state.tasks.iter().any(can_step)
+                state.tasks.iter().all(Task::is_finished) || state.tasks.iter().any(can_step)
             }),
         ];
-        let has = |op: Op| self.tasks.iter().any(|&(_, task)| task == op);
+        let has = |op: Op| self.tasks.iter().any(|work| work.op == op);
         if has(Op::Create) {
             properties.push(Property::<Self>::sometimes(
                 "a create succeeds",
@@ -402,7 +507,7 @@ impl Model for Lifecycle {
     }
 }
 
-fn check(driver: Driver, exists: bool, tasks: &[(usize, Op)]) {
+fn check(driver: Driver, exists: bool, tasks: &[Work]) {
     let model = Lifecycle {
         driver,
         exists,
@@ -410,6 +515,16 @@ fn check(driver: Driver, exists: bool, tasks: &[(usize, Op)]) {
     };
 
     model.checker().spawn_bfs().join().assert_properties();
+}
+
+/// A migrate of `tenant` in `process`, whose listener of `TenantEntered` migrates `other`.
+fn migrate_with_a_listener(process: usize, tenant: usize, other: usize) -> Work {
+    Work {
+        process,
+        op: Op::Migrate,
+        tenant,
+        listener_migrates: Some(other),
+    }
 }
 
 /// A test on SQLite and a test on a server, of tasks in their processes.
@@ -420,12 +535,12 @@ macro_rules! scenario {
 
             #[test]
             fn on_sqlite() {
-                check(Driver::Sqlite, $exists, &$tasks);
+                check(Driver::Sqlite, $exists, &$tasks.map(Work::from));
             }
 
             #[test]
             fn on_a_server() {
-                check(Driver::Server, $exists, &$tasks);
+                check(Driver::Server, $exists, &$tasks.map(Work::from));
             }
         }
     };
@@ -445,4 +560,9 @@ scenario!(
     each_op_in_one_process,
     exists: true,
     [(0, Op::Delete), (0, Op::Create), (0, Op::Migrate), (0, Op::Run)]
+);
+scenario!(
+    two_tenants_whose_listeners_migrate_each_other,
+    exists: true,
+    [migrate_with_a_listener(0, 0, 1), migrate_with_a_listener(1, 1, 0)]
 );
