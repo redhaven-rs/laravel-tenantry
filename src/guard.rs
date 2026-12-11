@@ -103,8 +103,6 @@ impl Guard {
         if matches!(scope, Some(Scope::Central)) {
             return Ok(());
         }
-        // MySQL returns no inserted row. So the framework reads a new model back by its key, from
-        // the place in the code that inserted it. No other read comes from the place of an insert.
         let inserts = || self.inserts.lock().unwrap_or_else(PoisonError::into_inner);
         let created = match query.driver {
             Driver::MySql => inserts()
@@ -147,7 +145,6 @@ impl Guard {
         sql: &str,
         created: Option<&'a TenantTable>,
     ) -> Result<Option<usize>, Stopped<'a>> {
-        // A statement can't use a table it doesn't name, so most statements skip the parser.
         let lowercase = sql.to_ascii_lowercase();
         let Some(named) = self
             .tables
@@ -199,7 +196,6 @@ impl<'a> Visitor for Checker<'a> {
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Stopped<'a>> {
         match statement {
-            // `pre_visit_select` checks each select of a query, and of every statement below.
             Statement::Query(_)
             | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
@@ -326,7 +322,6 @@ fn collect<'a>(table: &'a TableWithJoins, sources: &mut Vec<Source<'a>>, others:
     };
     add(&table.relation, None);
     for join in &table.joins {
-        // Only these joins drop the rows of the joined table that fail the join's conditions.
         let on = match &join.join_operator {
             JoinOperator::Join(JoinConstraint::On(on))
             | JoinOperator::Inner(JoinConstraint::On(on))
@@ -480,11 +475,6 @@ mod tests {
                 Driver::Sqlite,
                 "select * from users where exists (select * from projects where projects.user_id = users.id and projects.tenant_id = ?)",
             ),
-            // A subquery in `from` is checked as a query of its own.
-            (
-                Driver::Sqlite,
-                "select * from (select * from projects where tenant_id = ?) as ours",
-            ),
         ] {
             assert!(!stopped(driver, sql), "{sql}");
         }
@@ -523,37 +513,6 @@ mod tests {
             (
                 Driver::Sqlite,
                 "select * from users inner join projects on projects.user_id = users.id",
-            ),
-            // The join's own condition doesn't narrow the rows of the table on the other side.
-            (
-                Driver::Sqlite,
-                "select * from projects left join users on users.id = projects.user_id and projects.tenant_id = ?",
-            ),
-            // A column of another table doesn't narrow the rows of this one.
-            (
-                Driver::Sqlite,
-                "select * from projects, users where users.tenant_id = ?",
-            ),
-            // The guard doesn't read the columns of a subquery, so an unqualified column might be
-            // one of them.
-            (
-                Driver::Sqlite,
-                "select * from projects, (select 1) as one where tenant_id = ?",
-            ),
-            // A table in parentheses is still a source of the query.
-            (
-                Driver::Sqlite,
-                "select * from (projects inner join users on users.id = projects.user_id)",
-            ),
-            // A table of the same name in another schema is another table.
-            (
-                Driver::Postgres,
-                r#"select * from "projects" where "other"."projects"."tenant_id" = $1"#,
-            ),
-            // The tenant condition is on one use of the table but not the other.
-            (
-                Driver::Sqlite,
-                "select * from projects where tenant_id = ? and id in (select parent_id from projects)",
             ),
             (
                 Driver::Sqlite,
@@ -633,5 +592,60 @@ mod tests {
         ] {
             assert!(!stopped(Driver::Sqlite, sql), "{sql}");
         }
+    }
+    #[test]
+    fn a_subquery_in_from_is_checked_as_a_query_of_its_own() {
+        assert!(!stopped(
+            Driver::Sqlite,
+            "select * from (select * from projects where tenant_id = ?) as ours",
+        ));
+    }
+
+    #[test]
+    fn a_join_condition_doesnt_narrow_the_table_on_the_other_side() {
+        assert!(stopped(
+            Driver::Sqlite,
+            "select * from projects left join users on users.id = projects.user_id and projects.tenant_id = ?",
+        ));
+    }
+
+    #[test]
+    fn a_column_of_another_table_doesnt_narrow_this_one() {
+        assert!(stopped(
+            Driver::Sqlite,
+            "select * from projects, users where users.tenant_id = ?",
+        ));
+    }
+
+    #[test]
+    fn an_unqualified_column_beside_a_subquery_doesnt_narrow_the_table() {
+        assert!(stopped(
+            Driver::Sqlite,
+            "select * from projects, (select 1) as one where tenant_id = ?",
+        ));
+    }
+
+    #[test]
+    fn a_table_in_parentheses_is_still_a_source() {
+        assert!(stopped(
+            Driver::Sqlite,
+            "select * from (projects inner join users on users.id = projects.user_id)",
+        ));
+    }
+
+    #[test]
+    fn a_table_of_the_same_name_in_another_schema_is_another_table() {
+        assert!(stopped(
+            Driver::Postgres,
+            r#"select * from "projects" where "other"."projects"."tenant_id" = $1"#,
+        ));
+    }
+
+    #[test]
+    fn each_use_of_a_table_needs_the_tenant_condition() {
+        assert!(stopped(
+            Driver::Sqlite,
+            "select * from projects where tenant_id = ? and id in (select parent_id from projects)",
+        ));
     }
 }

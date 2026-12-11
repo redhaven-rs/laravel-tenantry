@@ -254,7 +254,6 @@ impl ServiceProvider for TenantryServiceProvider {
             if self.any_host {
                 middleware.trust_hosts(["*"]);
             }
-            // Identification is first, so that the session and the handler both run as the tenant.
             middleware.web(|web| {
                 web.prepend(identify::identify)
                     .append(identify::keep_sessions_apart);

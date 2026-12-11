@@ -78,7 +78,6 @@ impl FromStr for CentralDomains {
 
     fn from_str(domains: &str) -> Result<Self, Self::Err> {
         let domain = |entry: &str| {
-            // An IPv6 address has colons of its own, and brackets around it.
             let (host, port) = match entry.rsplit_once(':') {
                 Some((host, port)) if !entry.ends_with(']') => (host, Some(port)),
                 _ => (entry, None),
@@ -123,7 +122,6 @@ pub(crate) fn host_of(url: &str) -> Option<&str> {
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let end = match host.strip_prefix('[') {
-        // An IPv6 address has colons of its own.
         Some(address) => address.find(']')? + 2,
         None => host.find(':').unwrap_or(host.len()),
     };

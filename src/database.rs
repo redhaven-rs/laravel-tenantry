@@ -50,7 +50,6 @@ tokio::task_local! {
     reason = "this is the lock; `HOLDS_THE_LOCK` lets work inside it take it again"
 )]
 pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
-    // Work that this work awaits would wait for itself.
     if HOLDS_THE_LOCK.try_with(|()| ()).is_ok() {
         return work.await;
     }
@@ -71,14 +70,16 @@ async fn in_one_process<T>(
     let done = async {
         let mut held = session.begin().await?;
         if session.driver() == Driver::Postgres {
-            // This lock ends with the transaction.
-            let lock = "SELECT pg_advisory_xact_lock(8387231245791425145)";
-            held.query(lock).statement().await?;
+            let until_the_transaction_ends = "SELECT pg_advisory_xact_lock(8387231245791425145)";
+            held.query(until_the_transaction_ends).statement().await?;
         } else {
-            // This lock ends with the session. MariaDB has no endless wait.
-            let lock =
+            // MariaDB has no endless wait.
+            let until_the_session_ends =
                 "SELECT CAST(GET_LOCK(CONCAT('tenantry:', SHA1(DATABASE())), 86400) AS CHAR)";
-            let locked = held.query(lock).scalar::<String>().await?;
+            let locked = held
+                .query(until_the_session_ends)
+                .scalar::<String>()
+                .await?;
             if locked.as_deref() != Some("1") {
                 return Err(Error::MigrationLock.into());
             }
@@ -244,7 +245,6 @@ fn with_database(url: &str, database: &str) -> Option<String> {
             return Some(url.to_owned());
         }
         let directory = &location[..=location.rfind(['/', ':'])?];
-        // SQLite creates the file only in this mode.
         let options = match options {
             "" => "?mode=rwc".to_owned(),
             options if options.contains("mode=") => options.to_owned(),
@@ -304,7 +304,6 @@ fn path_of(location: &str) -> Option<usize> {
 /// Creates the database of `tenant` when its server doesn't have it, and runs the pending
 /// tenant migrations on it.
 pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
-    // A migration that runs the migrations would run itself.
     if MIGRATING.try_with(|()| ()).is_ok() {
         return Err(Error::MigratesInMigration.into());
     }
@@ -333,10 +332,6 @@ pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
         if let Some(connection) = &committing {
             one_at_a_time(create(connection)).await?;
         }
-        // A migration runs as its tenant, so its code can read the tenant's ID. The migrations
-        // take the lock after the work enters the tenant, so a `TenantEntered` listener can
-        // prepare a database too. Each scope copies the work that it wraps, so the box keeps the
-        // stack small when a listener builds a tenant.
         let row = Arc::new(tenant.clone());
         tenant::within(tenant.id.clone(), Some(row), || {
             Box::pin(one_at_a_time(async {
@@ -370,8 +365,6 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
             return statement(&server, sql).await;
         }
 
-        // PostgreSQL has no `IF NOT EXISTS` here. Another process can create the database between
-        // the check and the statement, so check again when the statement fails.
         let name = database.0.as_str();
         let exists = async || {
             let found = db::query!(

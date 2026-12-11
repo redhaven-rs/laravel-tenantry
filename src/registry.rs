@@ -283,17 +283,12 @@ async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel:
         Ok(_) => write(tenant).await,
         Err(error) => Err(error),
     };
-    // Another process can create the same tenant at this moment. That tenant has the connection.
     let exists =
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
     match &built {
         Err(error) if !exists(error) => {
-            if generated {
-                // The first error says why the build failed, so the build returns it. A drop that
-                // fails too leaves the database, as a build with a chosen ID does.
-                if let Err(error) = database::destroy(tenant).await {
-                    laravel::report(error);
-                }
+            if generated && let Err(error) = database::destroy(tenant).await {
+                laravel::report(error);
             }
         }
         _ => unbuilt.0 = None,
@@ -318,8 +313,6 @@ impl Drop for Unbuilt {
 async fn write(tenant: &Tenant) -> laravel::Result<()> {
     let written = central(|| {
         db::transaction(async |_| {
-            // SQLite has no row lock. There, a transaction that reads before it writes fails when
-            // another transaction writes. So this one writes first, and that locks the file.
             db::table("tenants")
                 .insert(values! { id: tenant.id.as_str(), data: &tenant.data })
                 .await?;
@@ -336,7 +329,6 @@ async fn write(tenant: &Tenant) -> laravel::Result<()> {
     .await;
 
     if written.is_err() {
-        // Names the ID or the domain in use, which another create can have written a moment ago.
         central(|| free(tenant)).await?;
     }
     written
@@ -408,7 +400,6 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     down(&id).await?;
     database::destroy(&tenant).await?;
     delete_files(&id).await?;
-    // Another `delete` of the same tenant can remove the row first. It dispatches the event.
     if !central(|| remove(&id)).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
@@ -421,8 +412,6 @@ async fn delete_files(id: &TenantId) -> laravel::Result<()> {
     let directory = tenant::directory(id);
     let mut deleted = Ok(());
     for name in laravel::config().filesystems.disks.keys() {
-        // Each application has an `s3` disk, which is invalid without a bucket. The application
-        // can't write to a disk with an invalid configuration, so it holds no files.
         let Ok(disk) = storage::disk(name) else {
             continue;
         };
@@ -468,8 +457,6 @@ pub async fn update(
     central(|| {
         db::transaction(async |_| {
             let tenant = || db::table("tenants").filter(col("id").eq(id.as_str()));
-            // SQLite has no row lock. There, a transaction that reads before it writes fails when
-            // another transaction writes. So this one writes first, and that locks the file.
             tenant().update(values! { id: id.as_str() }).await?;
             let stored = tenant().select(["data"]).lock_for_update();
             let Some(Stored { mut data }) = stored.get().await?.pop() else {
@@ -513,7 +500,6 @@ pub async fn add_domain(
         }
         let added = domains().insert(values! { domain: domain.as_str(), tenant_id: id.as_str() });
         match added.await {
-            // Another call can add the domain between the check and the insert.
             Err(error) if db::is_unique_violation(&error) => Err(taken().into()),
             added => added.map(drop),
         }
@@ -544,8 +530,6 @@ pub async fn remove_domain(
             let serving = db::table("domains").filter(col("tenant_id").eq(id.as_str()));
             serving.filter(col("domain").eq(domain)).delete()
         };
-        // A row from before Tenantry checked each domain holds the text as it was written. One
-        // call removes one row, so such a row goes first.
         match remove(written).await? {
             0 => remove(domain.as_str()).await,
             removed => Ok(removed),
@@ -613,7 +597,6 @@ pub async fn up(id: impl Into<TenantId>) -> laravel::Result<()> {
 }
 
 async fn set_down(id: TenantId, down: bool) -> laravel::Result<()> {
-    // MySQL counts no row for an update that changes nothing, so the count can't find the tenant.
     known(id.clone()).await?;
     central(|| {
         db::table("tenants")
@@ -664,8 +647,6 @@ where
     if let Some(connection) = tenant::connection(&id)
         && !database::is_registered(&connection)
     {
-        // Only a tenant in the `tenants` table gets a connection, so an ID that names no tenant
-        // leaves nothing behind.
         let registered = async {
             let row = match &tenant {
                 Some(row) => Arc::clone(row),
@@ -675,8 +656,6 @@ where
             database::register(&row).await
         };
         if let Err(error) = Box::pin(registered).await {
-            // The work still runs on the tenant's connection. Without a registration, each of
-            // its queries fails, and none reaches another database.
             laravel::report(error);
         }
     }
@@ -746,8 +725,6 @@ pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
     if tenant::central_connection().is_none() {
         return Err(Error::NoTenantDatabase.into());
     }
-    // Only a tenant in the `tenants` table gets a database. The work that builds a tenant runs as
-    // the tenant before the table has it.
     let tenant = match Scope::current() {
         Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
         _ => Arc::new(known(id).await?),

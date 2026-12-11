@@ -167,6 +167,25 @@ async fn tenant_returns_the_tenant_that_the_work_runs_as(_app: Application) -> l
 }
 
 #[laravel::test(app = with_databases)]
+async fn up_and_down_of_a_tenant_already_so_succeed(_app: Application) -> laravel::Result<()> {
+    tenants::create().id(tenant_id("acme")).await?;
+
+    tenants::up(tenant_id("acme")).await?;
+    tenants::down(tenant_id("acme")).await?;
+    tenants::down(tenant_id("acme")).await?;
+
+    assert!(tenants::find_or_fail(tenant_id("acme")).await?.down);
+    assert_stopped!(
+        Error::UnknownTenant { .. },
+        [
+            tenants::up(tenant_id("globex")),
+            tenants::down(tenant_id("globex"))
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = with_databases)]
 async fn delete_removes_the_tenant(_app: Application) -> laravel::Result<()> {
     storage::fake("local")?;
     storage::fake("public")?;

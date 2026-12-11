@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{LineColumn, TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
@@ -45,6 +45,10 @@ const SURFACES: [(&str, &[&str], &str); 4] = [
          such as the tenant's ID, not the request.",
     ),
 ];
+
+/// The `//` comments of `src/`. The fact of a comment belongs in a name, a type, or a test that
+/// fails without it. The count only goes down.
+const COMMENTS: usize = 12;
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
@@ -133,6 +137,24 @@ fn only_registry_identify_and_impersonation_turn_off_the_guard() {
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
+#[test]
+fn src_gets_no_new_comments() {
+    let found = comments();
+    let count = found.len();
+    assert!(
+        count <= COMMENTS,
+        "\nsrc/ has {count} `//` comments, and `COMMENTS` in tests/architecture.rs allows \
+         {COMMENTS}:\n{}\nPut the fact of each new comment in a name, a type, or a test that \
+         fails without it. Then delete the comment.\n",
+        found.join("\n"),
+    );
+    assert!(
+        count >= COMMENTS,
+        "\nsrc/ has {count} `//` comments now. Lower `COMMENTS` in tests/architecture.rs to \
+         {count}, so that no new comment takes the free place.\n"
+    );
+}
+
 fn layer(module: &str) -> usize {
     LAYERS
         .iter()
@@ -149,17 +171,9 @@ struct Source {
 
 impl Source {
     fn read() -> Self {
-        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
         let mut modules = BTreeMap::new();
         let mut root = BTreeMap::new();
-        for entry in fs::read_dir(src).expect("src/ is readable") {
-            let path = entry.expect("src/ is readable").path();
-            let module = path
-                .file_stem()
-                .expect("a file")
-                .to_string_lossy()
-                .into_owned();
-            let text = fs::read_to_string(&path).expect("a file of src/ is readable");
+        for (module, text) in files() {
             let file = syn::parse_file(&text).expect("a file of src/ parses");
             if module == "lib" {
                 root = root_names(&file);
@@ -200,6 +214,67 @@ impl Source {
             return Some(name.clone());
         }
         self.root.get(name).cloned()
+    }
+}
+
+/// Each file of `src/`, by its module, with its text.
+fn files() -> Vec<(String, String)> {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(src).expect("src/ is readable") {
+        let path = entry.expect("src/ is readable").path();
+        let module = path
+            .file_stem()
+            .expect("a file")
+            .to_string_lossy()
+            .into_owned();
+        let text = fs::read_to_string(&path).expect("a file of src/ is readable");
+        files.push((module, text));
+    }
+    files
+}
+
+/// Each `//` comment of `src/`, as `src/tenant.rs:12`. A doc comment doesn't count, and neither
+/// does `//` in a string.
+fn comments() -> Vec<String> {
+    let mut found = Vec::new();
+    for (module, text) in files() {
+        let tokens: TokenStream = text.parse().expect("a file of src/ lexes");
+        let mut literals = Vec::new();
+        literal_spans(tokens, &mut literals);
+        let in_a_literal = |at: LineColumn| {
+            let at = (at.line, at.column);
+            literals
+                .iter()
+                .any(|(start, end)| (start.line, start.column) <= at && at < (end.line, end.column))
+        };
+        for (index, line) in text.lines().enumerate() {
+            let is_a_comment = |&(at, _): &(usize, &str)| {
+                let doc = line[at + 2..].starts_with(['/', '!']) || line[..at].ends_with('/');
+                let column = line[..at].chars().count();
+                !doc && !in_a_literal(LineColumn {
+                    line: index + 1,
+                    column,
+                })
+            };
+            if line.match_indices("//").any(|found| is_a_comment(&found)) {
+                found.push(format!("src/{module}.rs:{}", index + 1));
+            }
+        }
+    }
+    found
+}
+
+/// Adds the start and the end of each literal in `tokens` to `spans`.
+fn literal_spans(tokens: TokenStream, spans: &mut Vec<(LineColumn, LineColumn)>) {
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => literal_spans(group.stream(), spans),
+            TokenTree::Literal(literal) => {
+                spans.push((literal.span().start(), literal.span().end()));
+            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
     }
 }
 

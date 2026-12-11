@@ -115,7 +115,6 @@ pub async fn finish(token: &str) -> laravel::Result<Impersonation> {
             .get::<Impersonation>()
             .await?
             .pop();
-        // Only one request deletes the row, so a token works once.
         let used = db::table("tenant_impersonations")
             .filter(col("token").eq(token))
             .delete()
