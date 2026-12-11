@@ -15,42 +15,28 @@ use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
 
-/// How to reach a tenant's database, and the migrations that build it.
 #[derive(Clone)]
 pub(crate) struct Database {
     pub(crate) migrations: Migrations,
-    /// Returns a tenant's connection. Without it, a tenant uses the application's own connection,
-    /// with another database.
     pub(crate) connection: Option<Resolver>,
-    /// A tenant's database is this prefix, then the tenant's ID.
     pub(crate) prefix: String,
-    /// `TENANT_DATABASE_MAX_CONNECTIONS`: the most connections that one tenant's database gets
-    /// from one process. Without it, a tenant gets as many as the application's own database.
     pub(crate) max_connections: Option<u32>,
 }
 
-/// An unused connection to a tenant's database closes after this time, so that an application
-/// with many tenants holds connections only for the tenants in use.
-const IDLE: Duration = Duration::from_secs(60);
+const AN_UNUSED_CONNECTION_CLOSES_AFTER: Duration = Duration::from_secs(60);
 
-/// The framework's migrator takes no lock, and two runs on one database fail. A create that fails
-/// also forgets a connection that another create of the same tenant could use.
-static PREPARING: Mutex<()> = Mutex::const_new(());
+static ONE_MIGRATOR_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
 tokio::task_local! {
-    /// Set for the work that holds [`PREPARING`].
+    /// Set for the work that holds [`ONE_MIGRATOR_AT_A_TIME`].
     static HOLDS_THE_LOCK: ();
     /// Set for the work that holds the lock on a tenant's database, from [`in_one_process`].
     static HOLDS_A_DATABASE: ();
 }
 
-/// Shows that the work holds no lock on a tenant's database, so [`in_one_process`] can take one.
-/// Work that held one lock and waited for another could wait for a process that waits for it.
-/// Inside a lock, only a tenant's migrations run the application's code.
 pub(crate) struct Unlocked(());
 
 impl Unlocked {
-    /// Returns [`Error::MigratesInMigration`] inside the lock on a tenant's database.
     pub(crate) fn here() -> Result<Self, Error> {
         match HOLDS_A_DATABASE.try_with(|()| ()) {
             Ok(()) => Err(Error::MigratesInMigration),
@@ -59,7 +45,6 @@ impl Unlocked {
     }
 }
 
-/// Runs `work` while no other work of this process builds or migrates a tenant.
 #[expect(
     clippy::disallowed_methods,
     reason = "this is the lock; `HOLDS_THE_LOCK` lets work inside it take it again"
@@ -68,14 +53,11 @@ pub(crate) async fn one_at_a_time<T>(work: impl Future<Output = T>) -> T {
     if HOLDS_THE_LOCK.try_with(|()| ()).is_ok() {
         return work.await;
     }
-    let _held = PREPARING.lock().await;
+    let _held = ONE_MIGRATOR_AT_A_TIME.lock().await;
 
     HOLDS_THE_LOCK.scope((), work).await
 }
 
-/// Runs `work` while no other process creates, migrates, or drops the database of `connection`.
-/// The lock is on the server, so it exists before the database and after it. It ends when its
-/// process ends. A connection that isn't a URL names no server, so its lock is in its database.
 async fn in_one_process<T>(
     _: Unlocked,
     connection: &AnyConnection,
@@ -121,10 +103,11 @@ async fn in_one_process<T>(
     done
 }
 
-/// Locks the file beside the SQLite database of `connection`, and returns it. The lock ends when
-/// the file closes. An in-memory database belongs to its process, so it needs no lock.
 async fn lock_file(connection: &AnyConnection) -> laravel::Result<Option<std::fs::File>> {
-    let database = connection.query(FILE).scalar::<String>().await?;
+    let database = connection
+        .query(SQLITE_FILE_OR_EMPTY_IN_MEMORY)
+        .scalar::<String>()
+        .await?;
     let Some(database) = database.filter(|file| !file.is_empty()) else {
         return Ok(None);
     };
@@ -146,7 +129,6 @@ pub(crate) fn is_registered(connection: &str) -> bool {
     db::manager().connection(connection).is_ok()
 }
 
-/// Registers the connection to the database of `tenant`, and returns its name.
 pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
     let id = &tenant.id;
     let config = laravel::config();
@@ -165,8 +147,8 @@ pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
     } else {
         let central = manager.configuration(&config.database.default)?;
         let database_name = format!("{}{id}", database.prefix);
-        let mut connection =
-            retarget(&central, |url| with_database(url, &database_name))?.idle_timeout(IDLE);
+        let mut connection = retarget(&central, |url| with_database(url, &database_name))?
+            .idle_timeout(AN_UNUSED_CONNECTION_CLOSES_AFTER);
         if let Some(max_connections) = database.max_connections {
             connection.max_connections = max_connections;
         }
@@ -187,14 +169,9 @@ pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
     Ok(name)
 }
 
-/// The name of a tenant's database on its server, short enough that the server keeps it whole.
-/// PostgreSQL cuts a name after 63 bytes, so a longer name could reach the database of the tenant
-/// whose name is the cut one. MySQL and MariaDB refuse a name over 64 characters.
 struct DatabaseName(String);
 
 impl DatabaseName {
-    /// The database that `connection` names. Returns `None` for SQLite, whose file has no such
-    /// limit, and for a connection that isn't a URL, which names no database that Tenantry reads.
     fn of(connection: &AnyConnection) -> Result<Option<Self>, Error> {
         let driver = connection.driver();
         if driver == Driver::Sqlite {
@@ -218,7 +195,6 @@ impl DatabaseName {
         Ok(Some(Self(name.to_owned())))
     }
 
-    /// The name, quoted for a statement on a server of `driver`.
     fn quoted(&self, driver: Driver) -> String {
         match driver {
             Driver::Postgres | Driver::Sqlite => format!("\"{}\"", self.0.replace('"', "\"\"")),
@@ -227,9 +203,6 @@ impl DatabaseName {
     }
 }
 
-/// The framework gives each running test a numbered copy of the application's database, such as
-/// `portal_2`. Returns the part of the name that numbers the copy, such as `_2`. A tenant's
-/// database gets the same part, so two running tests don't share it.
 async fn copy() -> laravel::Result<String> {
     let config = laravel::config();
     if config.app.env != Environment::Testing {
@@ -242,7 +215,7 @@ async fn copy() -> laravel::Result<String> {
     let (current, configured) = match central.driver() {
         Driver::Postgres => ("SELECT current_database()::text", database_of(url)),
         Driver::MySql | Driver::MariaDb => ("SELECT CAST(DATABASE() AS CHAR)", database_of(url)),
-        Driver::Sqlite => (FILE, file_stem(url)),
+        Driver::Sqlite => (SQLITE_FILE_OR_EMPTY_IN_MEMORY, file_stem(url)),
     };
     let current = central.query(current).scalar::<String>().await?;
     let current = current.as_deref().and_then(file_stem);
@@ -254,10 +227,9 @@ async fn copy() -> laravel::Result<String> {
         .to_owned())
 }
 
-/// Reads the file of a SQLite database. An in-memory database has an empty one.
-const FILE: &str = "SELECT file FROM pragma_database_list WHERE name = 'main'";
+const SQLITE_FILE_OR_EMPTY_IN_MEMORY: &str =
+    "SELECT file FROM pragma_database_list WHERE name = 'main'";
 
-/// `connection`, with each of its URLs changed by `swap`.
 fn retarget(
     connection: &ConnectionConfig,
     swap: impl Fn(&str) -> Option<String>,
@@ -283,8 +255,6 @@ fn retarget(
     Ok(connection)
 }
 
-/// `url` with `database` in place of its database. A SQLite URL gets the file `{database}.sqlite`
-/// beside its own file, and an in-memory database stays in memory.
 fn with_database(url: &str, database: &str) -> Option<String> {
     let (location, options) = url.split_at(url.find('?').unwrap_or(url.len()));
 
@@ -305,8 +275,6 @@ fn with_database(url: &str, database: &str) -> Option<String> {
     Some(format!("{server}{database}{options}"))
 }
 
-/// `url` with `suffix` after the name of its database. A SQLite file gets `suffix` before its
-/// extension, and an in-memory database stays as it is.
 fn with_suffix(url: &str, suffix: &str) -> Option<String> {
     let (location, options) = url.split_at(url.find('?').unwrap_or(url.len()));
     if !location.starts_with("sqlite:") {
@@ -324,8 +292,6 @@ fn with_suffix(url: &str, suffix: &str) -> Option<String> {
     ))
 }
 
-/// The name of a database, or of a SQLite file without its directory and its extension. `location`
-/// is a name, a file, or a SQLite URL. An in-memory database has no file.
 fn file_stem(location: &str) -> Option<&str> {
     let location = &location[..location.find('?').unwrap_or(location.len())];
     let file = location.rsplit(['/', ':']).next()?;
@@ -334,7 +300,6 @@ fn file_stem(location: &str) -> Option<&str> {
     (!stem.is_empty() && !location.ends_with(":memory:")).then_some(stem)
 }
 
-/// The database that a PostgreSQL or MySQL URL names.
 fn database_of(url: &str) -> Option<&str> {
     let location = &url[..url.find('?').unwrap_or(url.len())];
     let database = &location[path_of(location)? + 1..];
@@ -342,19 +307,12 @@ fn database_of(url: &str) -> Option<&str> {
     (!database.is_empty()).then_some(database)
 }
 
-/// Where the path of a URL starts: the first `/` after its host.
 fn path_of(location: &str) -> Option<usize> {
     let host = location.find("://")? + 3;
 
     Some(host + location[host..].find('/')?)
 }
 
-/// Creates the database of `tenant` when its server doesn't have it, and runs the pending
-/// tenant migrations on it. First `check` runs, inside the lock that [`destroy`] takes too, so a
-/// delete that ends first can stop the work.
-///
-/// The work enters the tenant before it takes the lock, so the listeners of `TenantEntered` run
-/// outside it, and can take the lock of any tenant.
 pub(crate) async fn prepare(
     tenant: &Tenant,
     check: impl Future<Output = laravel::Result<()>>,
@@ -399,8 +357,6 @@ pub(crate) async fn prepare(
     ran
 }
 
-/// Creates the database that `connection` names, when its server doesn't have it. A connection
-/// that isn't a URL names no database that Tenantry can read, so its database must exist.
 async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     let Some((server, database)) = server(connection)? else {
         return Ok(());
@@ -435,10 +391,6 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
-/// Drops the database of `tenant`, forgets its connection, and then runs `then`. No other process
-/// creates or migrates the database until `then` ends. On SQLite, other processes can hold a
-/// connection to the file, and a new file would leave them on the old one. So the file stays, and
-/// its tables are dropped.
 pub(crate) async fn destroy<T>(
     unlocked: Unlocked,
     tenant: &Tenant,
@@ -486,9 +438,6 @@ async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {
     dropped
 }
 
-/// A connection to the server of `connection`, on a database that every server has, and the name
-/// of the database that `connection` uses. Returns `None` for SQLite, and when `connection` isn't
-/// a URL.
 fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, DatabaseName)>> {
     let Some(database) = DatabaseName::of(connection)? else {
         return Ok(None);
