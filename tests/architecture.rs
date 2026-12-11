@@ -1,6 +1,6 @@
 //! Rules for the shape of `src/`, read from its syntax. Each failure says how to fix it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use proc_macro2::{LineColumn, TokenStream, TokenTree};
@@ -48,7 +48,7 @@ const SURFACES: [(&str, &[&str], &str); 4] = [
 
 /// The `//` comments of `src/`. The fact of a comment belongs in a name, a type, or a test that
 /// fails without it. The count only goes down.
-const COMMENTS: usize = 14;
+const COMMENTS: usize = 12;
 
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
@@ -152,6 +152,44 @@ fn src_gets_no_new_comments() {
         count >= COMMENTS,
         "\nsrc/ has {count} `//` comments now. Lower `COMMENTS` in tests/architecture.rs to \
          {count}, so that no new comment takes the free place.\n"
+    );
+}
+
+#[test]
+fn the_lifecycle_model_names_functions_that_src_has() {
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lifecycle.rs");
+    let model = fs::read_to_string(model).expect("tests/lifecycle.rs is readable");
+    let mut functions = BTreeSet::new();
+    for (module, text) in files() {
+        let mut found = Functions::default();
+        found.visit_file(&syn::parse_file(&text).expect("a file of src/ parses"));
+        functions.extend(found.0.into_iter().map(|name| format!("{module}::{name}")));
+    }
+
+    // Each `module::function` in a doc of the model, for a module of src/.
+    let named: BTreeSet<&str> = model
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|path| {
+            path.split_once("::").is_some_and(|(module, name)| {
+                LAYERS.contains(&module) && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+            })
+        })
+        .collect();
+    assert!(
+        !named.is_empty(),
+        "tests/lifecycle.rs names no function of src/"
+    );
+    let missing: Vec<_> = named
+        .difference(&functions.iter().map(String::as_str).collect())
+        .copied()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "\ntests/lifecycle.rs models {}, which src/ no longer has. Change the steps of the model \
+         to match the code, then name the functions that they model now.\n",
+        missing.join(", "),
     );
 }
 
@@ -413,5 +451,21 @@ impl<'ast> Visit<'ast> for Paths {
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         visit::visit_macro(self, mac);
         self.add_tokens(mac.tokens.clone());
+    }
+}
+
+/// The names of the functions in a file, methods too.
+#[derive(Default)]
+struct Functions(Vec<String>);
+
+impl Visit<'_> for Functions {
+    fn visit_item_fn(&mut self, item: &syn::ItemFn) {
+        self.0.push(item.sig.ident.to_string());
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
+        self.0.push(item.sig.ident.to_string());
+        visit::visit_impl_item_fn(self, item);
     }
 }

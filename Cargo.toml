@@ -40,6 +40,7 @@ laravel-rust = { version = "0.2", default-features = false, features = [
 ] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["time"] }
 

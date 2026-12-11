@@ -401,7 +401,7 @@ pub enum Error {
          do that work after the migrations"
     )]
     MigratesInMigration,
-    /// MySQL or MariaDB gave no lock on a tenant's database for its migrations.
+    /// MySQL or MariaDB gave no lock on a tenant's database to migrate it or to drop it.
     #[error("another process held the lock on the tenant's migrations for a day")]
     MigrationLock,
     /// The server can't name the tenant's database.
