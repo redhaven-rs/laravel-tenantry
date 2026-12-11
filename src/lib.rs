@@ -35,6 +35,7 @@
 mod commands;
 mod database;
 mod guard;
+mod host;
 mod identify;
 pub mod impersonation;
 mod registry;
@@ -52,16 +53,15 @@ use laravel::errors::Status;
 use laravel::foundation::ServiceProvider;
 
 use self::database::Database;
-pub use self::database::migrate;
 use self::guard::Guard;
 pub use self::guard::TenantTable;
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
 pub use self::registry::{
-    Tenant, TenantCreated, TenantDeleted, TenantEntered, TenantLeft, TenantUpdated, tenant,
+    TenantCreated, TenantDeleted, TenantUpdated, in_tenant, migrate, run, tenant,
 };
 pub use self::tenant::{
-    TenantId, central, channel, id, in_tenant, is, key, path, run, scope, spawn,
+    Tenant, TenantEntered, TenantId, TenantLeft, central, channel, id, is, key, path, scope, spawn,
 };
 
 /// The tenants that the application knows. They live in the `tenants` and `domains` tables of
@@ -102,7 +102,7 @@ struct Tenancy {
     database: Option<Database>,
     resolvers: Vec<Arc<dyn Stored>>,
     /// `CENTRAL_DOMAINS`.
-    central_domains: Option<Vec<identify::Host>>,
+    central_domains: Option<Vec<host::Host>>,
 }
 
 impl TenantryServiceProvider {
@@ -223,7 +223,7 @@ impl TenantryServiceProvider {
 impl ServiceProvider for TenantryServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let mut tenancy = self.tenancy.clone();
-        if let Some(domains) = env.get::<identify::CentralDomains>("CENTRAL_DOMAINS") {
+        if let Some(domains) = env.get::<host::CentralDomains>("CENTRAL_DOMAINS") {
             tenancy.central_domains = Some(domains.0);
         }
         if let Some(database) = &mut tenancy.database {

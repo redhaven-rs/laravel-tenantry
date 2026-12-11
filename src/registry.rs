@@ -1,85 +1,19 @@
 //! The tenants that the application knows, and the domains that serve them. Both live in the
-//! application's own database, in the `tenants` and `domains` tables.
+//! application's own database, in the `tenants` and `domains` tables. [`run`] runs work as one of
+//! these tenants.
 
 use std::pin::Pin;
 use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::event::Event;
+use laravel::queue::{Next, middleware};
 use laravel::{storage, str};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::identify::{self, Host};
-use crate::tenant::{self, Scope};
+use crate::host::{self, Host};
+use crate::tenant::{self, Scope, Tenant};
 use crate::{Error, TenantId, central, database};
-
-/// A tenant of the application.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Tenant {
-    /// The ID that [`run`](crate::run) takes. It also names the tenant's database.
-    pub id: TenantId,
-    /// What the application keeps about the tenant, such as its name or its plan.
-    pub data: Value,
-    /// The domains that serve the tenant, oldest first.
-    pub domains: Vec<String>,
-    /// Whether the tenant is [down](down) for maintenance.
-    pub down: bool,
-}
-
-impl Tenant {
-    /// Returns the value that [`data`](Self::data) holds under `key`, or `None` when it holds no
-    /// such value or the value isn't a `T`.
-    #[must_use]
-    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        T::deserialize(self.data.get(key)?).ok()
-    }
-
-    /// Returns the URL of `location` on the tenant's first domain, with the scheme and the port
-    /// of `APP_URL`. `location` is a path, or a URL of the application, such as `route!` returns.
-    /// Outside a request, the framework builds each URL from `APP_URL`, which no tenant serves.
-    ///
-    /// ```no_run
-    /// # async fn example() -> laravel::Result<()> {
-    /// let tenant = laravel_tenantry::tenant().await?;
-    /// let invoices = tenant.url("/invoices");
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// A domain without a dot is a subdomain of the host of `APP_URL`. It returns `None` when
-    /// the tenant has no domain.
-    #[must_use]
-    pub fn url(&self, location: &str) -> Option<String> {
-        let domain = self.domains.first()?;
-        let app_url = &laravel::config().app.url;
-        let (scheme, authority) = app_url.split_once("://").unwrap_or(("http", app_url));
-        let authority = authority.split('/').next().unwrap_or_default();
-        let (host, port) = match authority.rfind(':') {
-            // A colon inside the brackets of an IPv6 address starts no port.
-            Some(colon) if !authority[colon..].contains(']') => authority.split_at(colon),
-            _ => (authority, ""),
-        };
-        let subdomain_of = if domain.contains('.') { "" } else { host };
-        let dot = if subdomain_of.is_empty() { "" } else { "." };
-
-        // The path of a URL starts at the first `/` after its host.
-        let path = match location.split_once("://") {
-            Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
-            None => location,
-        };
-        let slash = if path.is_empty() || path.starts_with('/') {
-            ""
-        } else {
-            "/"
-        };
-
-        Some(format!(
-            "{scheme}://{domain}{dot}{subdomain_of}{port}{slash}{path}"
-        ))
-    }
-}
 
 /// A tenant was [created](create). Its database exists and is migrated.
 #[derive(Event)]
@@ -93,28 +27,6 @@ pub struct TenantCreated {
 pub struct TenantUpdated {
     /// The tenant after the change.
     pub tenant: Tenant,
-}
-
-/// Work started to [run](crate::run) as the tenant with this ID. A listener runs as the tenant,
-/// before the work. A listener that fails is reported, and the work still runs.
-///
-/// A `run` inside work that already runs as the same tenant dispatches no event. A tenant's
-/// migrations run as the tenant, so a listener can run before the tenant's tables exist.
-#[derive(Event)]
-#[event(at_dispatch)]
-pub struct TenantEntered {
-    /// The ID of the tenant that the work runs as.
-    pub id: TenantId,
-}
-
-/// Work that [ran](crate::run) as the tenant with this ID ended. A listener still runs as the
-/// tenant. When the work panics or is dropped, such as a request that the client closes, the
-/// listeners run in a task of their own.
-#[derive(Event)]
-#[event(at_dispatch)]
-pub struct TenantLeft {
-    /// The ID of the tenant that the work ran as.
-    pub id: TenantId,
 }
 
 /// A tenant was [deleted](delete), with its database and its files.
@@ -333,9 +245,9 @@ impl Create {
             down: false,
         };
 
-        match database::connection(&id) {
+        match tenant::connection(&id) {
             Some(connection) => {
-                database::one_at_a_time(build(&id, &tenant, connection, generated)).await?;
+                database::one_at_a_time(build(&tenant, connection, generated)).await?;
             }
             None => write(&tenant).await?,
         }
@@ -364,15 +276,10 @@ impl IntoFuture for Create {
 /// `generated` says that the ID is a new UUID. Then only this build can have made the database,
 /// so a build that fails drops it. An ID that the application chose can be in another process's
 /// build at the same moment, so that database stays.
-async fn build(
-    id: &TenantId,
-    tenant: &Tenant,
-    connection: String,
-    generated: bool,
-) -> laravel::Result<()> {
+async fn build(tenant: &Tenant, connection: String, generated: bool) -> laravel::Result<()> {
     central(|| free(tenant)).await?;
     let mut unbuilt = Unbuilt(Some(connection));
-    let built = match database::prepare(id, Some(tenant)).await {
+    let built = match database::prepare(tenant).await {
         Ok(_) => write(tenant).await,
         Err(error) => Err(error),
     };
@@ -384,7 +291,7 @@ async fn build(
             if generated {
                 // The first error says why the build failed, so the build returns it. A drop that
                 // fails too leaves the database, as a build with a chosen ID does.
-                if let Err(error) = database::destroy(id, tenant).await {
+                if let Err(error) = database::destroy(tenant).await {
                     laravel::report(error);
                 }
             }
@@ -499,7 +406,7 @@ pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let tenant = known(id.clone()).await?;
 
     down(&id).await?;
-    database::destroy(&id, &tenant).await?;
+    database::destroy(&tenant).await?;
     delete_files(&id).await?;
     // Another `delete` of the same tenant can remove the row first. It dispatches the event.
     if !central(|| remove(&id)).await? {
@@ -665,7 +572,7 @@ fn served(domain: &str) -> Result<Host, Error> {
             domain: domain.into(),
         });
     }
-    if identify::central_domains().contains(&domain) {
+    if host::central_domains().contains(&domain) {
         return Err(Error::CentralDomain {
             domain: domain.into(),
         });
@@ -717,13 +624,134 @@ async fn set_down(id: TenantId, down: bool) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Runs `work` as the tenant with the ID `tenant`, such as the rest of a request.
+///
+/// ```no_run
+/// # use laravel::model::model;
+/// # #[model]
+/// # pub struct Note { pub id: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let acme: laravel_tenantry::TenantId = "acme".parse()?;
+/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Inside `work`, [`id`](crate::id) returns the tenant's ID and [`scope`](crate::scope) filters on it. With a
+/// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
+/// also the default connection of `work`.
+///
+/// `work` is a closure, because a query picks its connection when it is built. The closure runs
+/// as the tenant, so what it builds belongs to the tenant.
+///
+/// Only work awaited inside `work` runs as the tenant. A task spawned from `work` does not, so
+/// spawn it with [`spawn`](crate::spawn).
+pub async fn run<T, F, W>(tenant: impl Into<TenantId>, work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    run_as(tenant.into(), None, work).await
+}
+
+/// Runs `work` as the tenant with the ID `id`. `tenant` is the tenant's row, when the caller has
+/// it.
+pub(crate) async fn run_as<T, F, W>(id: TenantId, mut tenant: Option<Arc<Tenant>>, work: F) -> T
+where
+    F: FnOnce() -> W,
+    W: IntoFuture<Output = T>,
+{
+    if let Some(connection) = tenant::connection(&id)
+        && !database::is_registered(&connection)
+    {
+        // Only a tenant in the `tenants` table gets a connection, so an ID that names no tenant
+        // leaves nothing behind.
+        let registered = async {
+            let row = match &tenant {
+                Some(row) => Arc::clone(row),
+                None => Arc::new(known(id.clone()).await?),
+            };
+            tenant = Some(Arc::clone(&row));
+            database::register(&row).await
+        };
+        if let Err(error) = Box::pin(registered).await {
+            // The work still runs on the tenant's connection. Without a registration, each of
+            // its queries fails, and none reaches another database.
+            laravel::report(error);
+        }
+    }
+
+    tenant::within(id, tenant, work).await
+}
+
 /// Runs `work` as `tenant`, which the caller already read, so that [`tenant`] needs no query.
-pub(crate) async fn run<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
+pub(crate) async fn run_read<T, F, W>(tenant: Tenant, work: F) -> laravel::Result<T>
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
     let id = tenant.id.clone();
 
-    Ok(tenant::run_as(id, Some(Arc::new(tenant)), work).await)
+    Ok(run_as(id, Some(Arc::new(tenant)), work).await)
+}
+
+/// Job middleware that runs a job as the tenant with the ID `tenant`. A worker runs each job with
+/// no tenant, so the job carries the ID of its tenant and names this middleware:
+///
+/// ```no_run
+/// use laravel::queue::{IntoMiddleware, Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendInvoice {
+///     pub tenant_id: laravel_tenantry::TenantId,
+///     pub invoice_id: i64,
+/// }
+///
+/// #[job]
+/// impl SendInvoice {
+///     fn middleware(&self) -> impl IntoMiddleware {
+///         laravel_tenantry::in_tenant(self.tenant_id.clone())
+///     }
+///
+///     async fn handle(self) -> laravel::Result<()> {
+///         // This code runs as the tenant...
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// Dispatch the job with `tenant_id: laravel_tenantry::id()?`. A model in a field of the job is
+/// read before the middleware runs, so carry the ID of a tenant's model, not the model.
+#[middleware]
+pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
+    run_as(tenant, None, || next.run()).await
+}
+
+/// Runs the pending tenant migrations on the database of the tenant with the ID `tenant`, and
+/// returns how many migrations ran. Call it after you add a tenant migration.
+/// [`tenants::create`](crate::tenants::create) calls it for a new tenant. The migrations run as
+/// the tenant, so their code can read [`id`](crate::id).
+///
+/// On PostgreSQL, MySQL, and MariaDB, it creates the database first when the server doesn't have
+/// it. SQLite creates its own file.
+///
+/// # Errors
+///
+/// Returns an error when the application has no
+/// [tenant database](crate::TenantryServiceProvider::tenant_database), when the tenant doesn't
+/// exist, or when a migration fails. A tenant migration that
+/// calls it gets an error, because one tenant's migrations run at a time.
+pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
+    let id = tenant.into();
+    if tenant::central_connection().is_none() {
+        return Err(Error::NoTenantDatabase.into());
+    }
+    // Only a tenant in the `tenants` table gets a database. The work that builds a tenant runs as
+    // the tenant before the table has it.
+    let tenant = match Scope::current() {
+        Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
+        _ => Arc::new(known(id).await?),
+    };
+
+    database::prepare(&tenant).await
 }

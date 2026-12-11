@@ -9,34 +9,15 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 7] = [
+const LAYERS: [&str; 8] = [
     "tenant",
+    "host",
     "guard",
     "database",
     "registry",
     "identify",
     "impersonation",
     "commands",
-];
-
-/// The uses that go up a layer. Each one closes a cycle. Remove them, and add none.
-const UPWARD: [(&str, &str, &str); 4] = [
-    (
-        "tenant",
-        "database",
-        "`run` registers the tenant's connection",
-    ),
-    ("tenant", "registry", "`run` reads the tenant's row"),
-    (
-        "database",
-        "registry",
-        "a connection resolver takes a `Tenant`",
-    ),
-    (
-        "registry",
-        "identify",
-        "the rules for domains live in `identify`",
-    ),
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
@@ -81,37 +62,26 @@ fn each_module_uses_only_the_modules_below_it() {
         }
     }
     for ((from, to), line) in source.uses() {
-        let upward = layer(&to) > layer(&from);
-        let known = UPWARD
-            .iter()
-            .any(|(a, b, _)| (*a, *b) == (from.as_str(), to.as_str()));
-        if upward && !known {
-            let below = LAYERS.get(..layer(&from)).unwrap_or_default().join("`, `");
+        if layer(&to) > layer(&from) {
+            let below = LAYERS.get(..layer(&from)).unwrap_or_default();
+            let fix = if below.is_empty() {
+                format!(
+                    "`{from}` is the bottom layer. Move what it needs from `{to}` into `{from}`."
+                )
+            } else {
+                format!(
+                    "`{from}` uses only the modules below it: `{}`. Move what it needs from \
+                     `{to}` down into one of them, or into `{from}`.",
+                    below.join("`, `")
+                )
+            };
             broken.push(format!(
-                "src/{from}.rs:{line} uses `{to}`, which is above it. `{from}` uses only the \
-                 modules below it: `{below}`. Move what it needs from `{to}` down into one of \
-                 them, or into `{from}`."
+                "src/{from}.rs:{line} uses `{to}`, which is above it. {fix}"
             ));
         }
     }
 
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
-}
-
-#[test]
-fn each_known_upward_use_still_exists() {
-    let uses = Source::read().uses();
-    let mut gone = Vec::new();
-    for (from, to, why) in UPWARD {
-        if !uses.contains_key(&(from.to_owned(), to.to_owned())) {
-            gone.push(format!(
-                "`{from}` no longer uses `{to}` ({why}). Delete its entry from `UPWARD` in \
-                 tests/architecture.rs, so that the use can't come back."
-            ));
-        }
-    }
-
-    assert!(gone.is_empty(), "\n{}\n", gone.join("\n"));
 }
 
 #[test]

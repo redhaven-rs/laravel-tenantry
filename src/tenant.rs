@@ -6,14 +6,13 @@ use std::sync::Arc;
 
 use laravel::context::Context;
 use laravel::db::{self, Condition, IntoExpr};
-use laravel::event;
-use laravel::queue::{Next, middleware};
+use laravel::event::{self, Event};
 use laravel::task;
-use serde::de::{self, Deserialize, Deserializer};
+use serde::de::{self, Deserialize, DeserializeOwned, Deserializer};
 use serde::{Serialize, Serializer};
+use serde_json::Value;
 
-use crate::registry::{self, Tenant, TenantEntered, TenantLeft};
-use crate::{Error, database};
+use crate::{Error, Tenancy};
 
 tokio::task_local! {
     static SCOPE: Scope;
@@ -30,6 +29,94 @@ impl Scope {
     pub(crate) fn current() -> Option<Self> {
         SCOPE.try_with(Clone::clone).ok()
     }
+}
+
+/// A tenant of the application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Tenant {
+    /// The ID that [`run`](crate::run) takes. It also names the tenant's database.
+    pub id: TenantId,
+    /// What the application keeps about the tenant, such as its name or its plan.
+    pub data: Value,
+    /// The domains that serve the tenant, oldest first.
+    pub domains: Vec<String>,
+    /// Whether the tenant is [down](crate::tenants::down) for maintenance.
+    pub down: bool,
+}
+
+impl Tenant {
+    /// Returns the value that [`data`](Self::data) holds under `key`, or `None` when it holds no
+    /// such value or the value isn't a `T`.
+    #[must_use]
+    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.data.get(key)?).ok()
+    }
+
+    /// Returns the URL of `location` on the tenant's first domain, with the scheme and the port
+    /// of `APP_URL`. `location` is a path, or a URL of the application, such as `route!` returns.
+    /// Outside a request, the framework builds each URL from `APP_URL`, which no tenant serves.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// let tenant = laravel_tenantry::tenant().await?;
+    /// let invoices = tenant.url("/invoices");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A domain without a dot is a subdomain of the host of `APP_URL`. It returns `None` when
+    /// the tenant has no domain.
+    #[must_use]
+    pub fn url(&self, location: &str) -> Option<String> {
+        let domain = self.domains.first()?;
+        let app_url = &laravel::config().app.url;
+        let (scheme, authority) = app_url.split_once("://").unwrap_or(("http", app_url));
+        let authority = authority.split('/').next().unwrap_or_default();
+        let (host, port) = match authority.rfind(':') {
+            // A colon inside the brackets of an IPv6 address starts no port.
+            Some(colon) if !authority[colon..].contains(']') => authority.split_at(colon),
+            _ => (authority, ""),
+        };
+        let subdomain_of = if domain.contains('.') { "" } else { host };
+        let dot = if subdomain_of.is_empty() { "" } else { "." };
+
+        // The path of a URL starts at the first `/` after its host.
+        let path = match location.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
+            None => location,
+        };
+        let slash = if path.is_empty() || path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+
+        Some(format!(
+            "{scheme}://{domain}{dot}{subdomain_of}{port}{slash}{path}"
+        ))
+    }
+}
+
+/// Work started to [run](crate::run) as the tenant with this ID. A listener runs as the tenant,
+/// before the work. A listener that fails is reported, and the work still runs.
+///
+/// A `run` inside work that already runs as the same tenant dispatches no event. A tenant's
+/// migrations run as the tenant, so a listener can run before the tenant's tables exist.
+#[derive(Event)]
+#[event(at_dispatch)]
+pub struct TenantEntered {
+    /// The ID of the tenant that the work runs as.
+    pub id: TenantId,
+}
+
+/// Work that [ran](crate::run) as the tenant with this ID ended. A listener still runs as the
+/// tenant. When the work panics or is dropped, such as a request that the client closes, the
+/// listeners run in a task of their own.
+#[derive(Event)]
+#[event(at_dispatch)]
+pub struct TenantLeft {
+    /// The ID of the tenant that the work ran as.
+    pub id: TenantId,
 }
 
 /// A tenant's ID: 1 to 63 letters, digits, `-`, or `_`. It is text that can name a database, so
@@ -168,68 +255,23 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
-/// Runs `work` as the tenant with the ID `tenant`, such as the rest of a request.
-///
-/// ```no_run
-/// # use laravel::model::model;
-/// # #[model]
-/// # pub struct Note { pub id: i64 }
-/// # async fn example() -> laravel::Result<()> {
-/// let acme: laravel_tenantry::TenantId = "acme".parse()?;
-/// let notes = laravel_tenantry::run(acme, || Note::query().count()).await?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// Inside `work`, [`id`] returns the tenant's ID and [`scope`] filters on it. With a
-/// [tenant database](crate::TenantryServiceProvider::tenant_database), the tenant's database is
-/// also the default connection of `work`.
-///
-/// `work` is a closure, because a query picks its connection when it is built. The closure runs
-/// as the tenant, so what it builds belongs to the tenant.
-///
-/// Only work awaited inside `work` runs as the tenant. A task spawned from `work` does not, so
-/// spawn it with [`spawn`].
-pub async fn run<T, F, W>(tenant: impl Into<TenantId>, work: F) -> T
+/// Runs `work` as the tenant with the ID `id`, on the connection to its database. `row` is the
+/// tenant's row, when the caller has it. The caller registers the connection first.
+pub(crate) async fn within<T, F, W>(id: TenantId, row: Option<Arc<Tenant>>, work: F) -> T
 where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    run_as(tenant.into(), None, work).await
-}
-
-pub(crate) async fn run_as<T, F, W>(id: TenantId, mut tenant: Option<Arc<Tenant>>, work: F) -> T
-where
-    F: FnOnce() -> W,
-    W: IntoFuture<Output = T>,
-{
-    let connection = database::connection(&id);
-    if let Some(connection) = &connection
-        && !database::is_registered(connection)
-    {
-        // Only a tenant in the `tenants` table gets a connection, so an ID that names no tenant
-        // leaves nothing behind.
-        let registered = async {
-            if tenant.is_none() {
-                tenant = Some(Arc::new(registry::known(id.clone()).await?));
-            }
-            database::register(&id, tenant.as_deref()).await
-        };
-        if let Err(error) = Box::pin(registered).await {
-            // The work still runs on the tenant's connection. Without a registration, each of
-            // its queries fails, and none reaches another database.
-            laravel::report(error);
-        }
-    }
+    let connection = connection(&id);
 
     // Work that already runs as this tenant enters no tenant, so it dispatches no event. It
     // keeps the tenant's row, when the outer work has it.
-    if let Some(Scope::Tenant(current, row)) = Scope::current()
+    if let Some(Scope::Tenant(current, outer)) = Scope::current()
         && current == id
     {
-        return enter(Scope::Tenant(id, tenant.or(row)), connection, work).await;
+        return enter(Scope::Tenant(id, row.or(outer)), connection, work).await;
     }
-    let scope = Scope::Tenant(id.clone(), tenant);
+    let scope = Scope::Tenant(id.clone(), row);
 
     enter(scope, connection, || async move {
         let mut leaving = Leaving(Some(id.clone()));
@@ -241,6 +283,20 @@ where
         output
     })
     .await
+}
+
+/// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
+/// database of their own.
+pub(crate) fn connection(id: &TenantId) -> Option<String> {
+    central_connection().map(|_| format!("tenant_{id}"))
+}
+
+/// The name of the application's own connection, when tenants have a database of their own.
+pub(crate) fn central_connection() -> Option<String> {
+    let config = laravel::config();
+    config.get::<Tenancy>()?.database.as_ref()?;
+
+    Some(config.database.default.clone())
 }
 
 /// Dispatches [`TenantLeft`] for work that ends before its end: a panic, or a request that the
@@ -259,7 +315,7 @@ impl Drop for Leaving {
         else {
             return;
         };
-        let connection = database::connection(&id);
+        let connection = connection(&id);
         let left = move || enter(scope, connection, || announce(TenantLeft { id }));
 
         // A graceful shutdown waits for background work. It admits none after it starts, so the
@@ -300,7 +356,7 @@ where
     F: FnOnce() -> W,
     W: IntoFuture<Output = T>,
 {
-    enter(Scope::Central, database::central_connection(), work).await
+    enter(Scope::Central, central_connection(), work).await
 }
 
 /// Runs `work` in `scope`, with `connection` as the default connection.
@@ -335,38 +391,6 @@ where
         Some(scope) => laravel::task::spawn(SCOPE.scope(scope, work)),
         None => laravel::task::spawn(work),
     }
-}
-
-/// Job middleware that runs a job as the tenant with the ID `tenant`. A worker runs each job with
-/// no tenant, so the job carries the ID of its tenant and names this middleware:
-///
-/// ```no_run
-/// use laravel::queue::{IntoMiddleware, Queueable, job};
-///
-/// #[derive(Queueable)]
-/// pub struct SendInvoice {
-///     pub tenant_id: laravel_tenantry::TenantId,
-///     pub invoice_id: i64,
-/// }
-///
-/// #[job]
-/// impl SendInvoice {
-///     fn middleware(&self) -> impl IntoMiddleware {
-///         laravel_tenantry::in_tenant(self.tenant_id.clone())
-///     }
-///
-///     async fn handle(self) -> laravel::Result<()> {
-///         // This code runs as the tenant...
-///         Ok(())
-///     }
-/// }
-/// ```
-///
-/// Dispatch the job with `tenant_id: laravel_tenantry::id()?`. A model in a field of the job is
-/// read before the middleware runs, so carry the ID of a tenant's model, not the model.
-#[middleware]
-pub async fn in_tenant(next: Next, tenant: TenantId) -> laravel::Result<()> {
-    run_as(tenant, None, || next.run()).await
 }
 
 /// Returns `name` as a key of the current tenant, such as `tenant:acme:settings`, for a store
@@ -465,7 +489,7 @@ pub fn is(tenant: impl ToString) -> bool {
     current().is_ok_and(|id| id.as_str() == tenant.to_string())
 }
 
-/// Returns the ID of the tenant the current work [runs](run) as.
+/// Returns the ID of the tenant the current work [runs](crate::run) as.
 ///
 /// ```no_run
 /// # fn example() -> laravel::Result<()> {

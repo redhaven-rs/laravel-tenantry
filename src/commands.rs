@@ -7,8 +7,8 @@ use laravel::container::Inject;
 use laravel::db::Seeders;
 use laravel_database::db::seeders;
 
-use crate::registry::{self, Tenant};
-use crate::{Error, TenantId, database};
+use crate::registry;
+use crate::{Error, Tenant, TenantId, database};
 
 /// Run the pending tenant migrations on the tenants' databases.
 #[derive(clap::Parser)]
@@ -31,7 +31,7 @@ impl Migrate {
 
         let mut outcome = Outcome::default();
         for tenant in &tenants {
-            let ran = database::prepare(&tenant.id, Some(tenant)).await;
+            let ran = database::prepare(tenant).await;
             outcome.show(
                 console,
                 tenant,
@@ -139,7 +139,7 @@ impl Seed {
         let mut outcome = Outcome::default();
         for tenant in tenants {
             let seed = || seeders::run((seeder.run)(), BTreeSet::new(), None);
-            let ran = registry::run(tenant.clone(), seed).await.flatten();
+            let ran = registry::run_read(tenant.clone(), seed).await.flatten();
             outcome.show(console, &tenant, ran.map(|_| "seeded.".to_owned()));
         }
         Ok(outcome.exit_code(console))
