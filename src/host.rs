@@ -216,8 +216,10 @@ mod tests {
             let at = at.index(labels.len() + 1);
             labels.insert(at, &bad);
 
-            // A host from `of_request` or `written` loses an empty label at its end.
-            prop_assert!(!Host(labels.join(".").to_ascii_lowercase()).is_a_name());
+            prop_assert!(
+                !Host(labels.join(".").to_ascii_lowercase()).is_a_name(),
+                "a host from `of_request` or `written` loses an empty label at its end"
+            );
         }
 
         #[test]

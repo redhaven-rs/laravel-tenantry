@@ -856,9 +856,9 @@ mod tests {
             }
 
             fn condition(&self, condition: &Condition) -> String {
-                // AND binds tighter than OR, so an OR inside an AND needs its parentheses.
-                let operand = |operand: &Condition, and: bool| match operand {
-                    Condition::Or(..) if and => format!("({})", self.condition(operand)),
+                let and_binds_tighter_than_or = |operand: &Condition, in_an_and: bool| match operand
+                {
+                    Condition::Or(..) if in_an_and => format!("({})", self.condition(operand)),
                     _ => self.condition(operand),
                 };
                 match condition {
@@ -866,10 +866,18 @@ mod tests {
                     Condition::Nested(inner) => format!("({})", self.condition(inner)),
                     Condition::Not(inner) => format!("NOT ({})", self.condition(inner)),
                     Condition::And(left, right) => {
-                        format!("{} AND {}", operand(left, true), operand(right, true))
+                        format!(
+                            "{} AND {}",
+                            and_binds_tighter_than_or(left, true),
+                            and_binds_tighter_than_or(right, true)
+                        )
                     }
                     Condition::Or(left, right) => {
-                        format!("{} OR {}", operand(left, false), operand(right, false))
+                        format!(
+                            "{} OR {}",
+                            and_binds_tighter_than_or(left, false),
+                            and_binds_tighter_than_or(right, false)
+                        )
                     }
                 }
             }

@@ -318,16 +318,15 @@ impl Drop for Leaving {
         let connection = connection(&id);
         let left = move || enter(scope, connection, || announce(TenantLeft { id }));
 
-        // A graceful shutdown waits for background work. It admits none after it starts, so the
-        // listeners then run in a plain task.
-        let waited_for = {
+        let a_graceful_shutdown_waits_for_it = {
             let left = left.clone();
             task::background(async move {
                 left().await;
                 Ok(())
             })
         };
-        if waited_for.is_err() {
+        let the_shutdown_admits_no_more_background_work = a_graceful_shutdown_waits_for_it.is_err();
+        if the_shutdown_admits_no_more_background_work {
             task::spawn(left());
         }
     }
