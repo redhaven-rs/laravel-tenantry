@@ -10,9 +10,8 @@ use laravel_database::db::migrations::Migrator;
 use laravel_database::db::migrations::database::drop_all;
 use tokio::sync::Mutex;
 
-use crate::registry::{self, Tenant};
-use crate::tenant::{self, Scope};
-use crate::{Error, Tenancy, TenantId};
+use crate::tenant::{self, Tenant};
+use crate::{Error, Tenancy};
 
 pub(crate) type Resolver = Arc<dyn Fn(&Tenant) -> ConnectionConfig + Send + Sync>;
 
@@ -93,27 +92,13 @@ async fn in_one_process<T>(
     done
 }
 
-/// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
-/// database of their own.
-pub(crate) fn connection(id: &TenantId) -> Option<String> {
-    central_connection().map(|_| format!("tenant_{id}"))
-}
-
-/// The name of the application's own connection, when tenants have a database of their own.
-pub(crate) fn central_connection() -> Option<String> {
-    let config = laravel::config();
-    config.get::<Tenancy>()?.database.as_ref()?;
-
-    Some(config.database.default.clone())
-}
-
 pub(crate) fn is_registered(connection: &str) -> bool {
     db::manager().connection(connection).is_ok()
 }
 
-/// Registers the connection to the database of tenant `id`, and returns its name. `tenant` is the
-/// tenant's row, when the caller has it.
-pub(crate) async fn register(id: &TenantId, tenant: Option<&Tenant>) -> laravel::Result<String> {
+/// Registers the connection to the database of `tenant`, and returns its name.
+pub(crate) async fn register(tenant: &Tenant) -> laravel::Result<String> {
+    let id = &tenant.id;
     let config = laravel::config();
     let database = config
         .get::<Tenancy>()
@@ -125,19 +110,17 @@ pub(crate) async fn register(id: &TenantId, tenant: Option<&Tenant>) -> laravel:
         return Ok(name);
     }
 
-    let mut connection = match (&database.connection, tenant) {
-        (Some(resolve), Some(tenant)) => resolve(tenant),
-        (Some(resolve), None) => resolve(&registry::known(id.clone()).await?),
-        (None, _) => {
-            let central = manager.configuration(&config.database.default)?;
-            let database_name = format!("{}{id}", database.prefix);
-            let mut connection =
-                retarget(&central, |url| with_database(url, &database_name))?.idle_timeout(IDLE);
-            if let Some(max_connections) = database.max_connections {
-                connection.max_connections = max_connections;
-            }
-            connection
+    let mut connection = if let Some(resolve) = &database.connection {
+        resolve(tenant)
+    } else {
+        let central = manager.configuration(&config.database.default)?;
+        let database_name = format!("{}{id}", database.prefix);
+        let mut connection =
+            retarget(&central, |url| with_database(url, &database_name))?.idle_timeout(IDLE);
+        if let Some(max_connections) = database.max_connections {
+            connection.max_connections = max_connections;
         }
+        connection
     };
     let copy = copy().await?;
     // Tenantry can't rename the database of a connection that isn't a URL.
@@ -318,43 +301,14 @@ fn path_of(location: &str) -> Option<usize> {
     Some(host + location[host..].find('/')?)
 }
 
-/// Runs the pending tenant migrations on the database of the tenant with the ID `tenant`, and
-/// returns how many migrations ran. Call it after you add a tenant migration.
-/// [`tenants::create`](crate::tenants::create) calls it for a new tenant. The migrations run as
-/// the tenant, so their code can read [`id`](crate::id).
-///
-/// On PostgreSQL, MySQL, and MariaDB, it creates the database first when the server doesn't have
-/// it. SQLite creates its own file.
-///
-/// # Errors
-///
-/// Returns an error when the application has no
-/// [tenant database](crate::TenantryServiceProvider::tenant_database), when the tenant doesn't
-/// exist, or when a migration fails. A tenant migration that
-/// calls it gets an error, because one tenant's migrations run at a time.
-pub async fn migrate(tenant: impl Into<TenantId>) -> laravel::Result<usize> {
-    let id = tenant.into();
-    if central_connection().is_none() {
-        return Err(Error::NoTenantDatabase.into());
-    }
-    // Only a tenant in the `tenants` table gets a database. The work that builds a tenant runs as
-    // the tenant before the table has it.
-    let tenant = match Scope::current() {
-        Some(Scope::Tenant(current, Some(tenant))) if current == id => tenant,
-        _ => Arc::new(registry::known(id.clone()).await?),
-    };
-
-    prepare(&id, Some(&tenant)).await
-}
-
-/// Creates the database of tenant `id` when its server doesn't have it, and runs the pending
+/// Creates the database of `tenant` when its server doesn't have it, and runs the pending
 /// tenant migrations on it.
-pub(crate) async fn prepare(id: &TenantId, tenant: Option<&Tenant>) -> laravel::Result<usize> {
+pub(crate) async fn prepare(tenant: &Tenant) -> laravel::Result<usize> {
     // A migration that runs the migrations would run itself.
     if MIGRATING.try_with(|()| ()).is_ok() {
         return Err(Error::MigratesInMigration.into());
     }
-    let name = register(id, tenant).await?;
+    let name = register(tenant).await?;
     let config = laravel::config();
     let migrations = config
         .get::<Tenancy>()
@@ -383,8 +337,8 @@ pub(crate) async fn prepare(id: &TenantId, tenant: Option<&Tenant>) -> laravel::
         // take the lock after the work enters the tenant, so a `TenantEntered` listener can
         // prepare a database too. Each scope copies the work that it wraps, so the box keeps the
         // stack small when a listener builds a tenant.
-        let tenant = tenant.cloned().map(Arc::new);
-        tenant::run_as(id.clone(), tenant, || {
+        let row = Arc::new(tenant.clone());
+        tenant::within(tenant.id.clone(), Some(row), || {
             Box::pin(one_at_a_time(async {
                 let migrating = MIGRATING.scope((), migrator.migrate(|_| {}));
                 match &committing {
@@ -441,14 +395,14 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
-/// Drops the database of tenant `id`, and forgets its connection. On SQLite, other processes can
+/// Drops the database of `tenant`, and forgets its connection. On SQLite, other processes can
 /// hold a connection to the file, and a new file would leave them on the old one. So the file
 /// stays, and its tables are dropped.
-pub(crate) async fn destroy(id: &TenantId, tenant: &Tenant) -> laravel::Result<()> {
-    if central_connection().is_none() {
+pub(crate) async fn destroy(tenant: &Tenant) -> laravel::Result<()> {
+    if tenant::central_connection().is_none() {
         return Ok(());
     }
-    let name = register(id, Some(tenant)).await?;
+    let name = register(tenant).await?;
     let manager = db::manager();
     let connection = manager.connection(&name)?;
     manager.remove_connection(&name);
