@@ -296,6 +296,41 @@ async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::R
     deployment.run(deployment.with_databases(), test).await
 }
 
+/// PostgreSQL cuts a name after 63 bytes, so a `DROP DATABASE` with a longer name drops the
+/// database whose name is the cut one. A tenant whose name is too long gets no connection, so its
+/// `delete` drops no database.
+#[laravel::test]
+async fn a_delete_never_drops_the_database_whose_name_the_server_cuts() -> laravel::Result<()> {
+    let deployment = Deployment::new("cut");
+    let test = async |_| {
+        // A SQLite file has no such limit.
+        let Some(server) = deployment.server() else {
+            return Ok(());
+        };
+        let limit = match server.driver() {
+            Driver::Postgres => 63,
+            _ => 64,
+        };
+        server.close().await;
+        let fits = tenant_id("a".repeat(limit - deployment.prefix().len()));
+        tenants::create().id(&fits).await?;
+
+        // `create` refuses this ID, so its row comes from outside Tenantry.
+        let cut = tenant_id(format!("{fits}a"));
+        let row = values! { id: cut.as_str(), data: &json!({}) };
+        central(|| db::table("tenants").insert(row)).await?;
+        let error = tenants::delete(&cut).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(Error::LongDatabaseName { .. })),
+            "{error}"
+        );
+        assert!(deployment.left(&fits).await?);
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
 #[laravel::test]
 async fn changes_to_one_tenant_at_the_same_moment_all_stay() -> laravel::Result<()> {
     let deployment = Deployment::new("changes");

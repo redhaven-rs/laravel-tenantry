@@ -157,7 +157,7 @@ enum Source {
 /// What a request gives to find its tenant.
 enum Named {
     Id(String),
-    Domain(String),
+    Domain(Host),
 }
 
 impl By {
@@ -197,7 +197,7 @@ impl Resolver for By {
     async fn resolve(&self, request: &Request) -> laravel::Result<Option<Tenant>> {
         let tenant = match self.named(request)? {
             None => return Ok(None),
-            Some(Named::Domain(domain)) => registry::for_domain(&domain).await?,
+            Some(Named::Domain(domain)) => registry::for_host(&domain).await?,
             // Text that can't be a tenant ID names no tenant, so it needs no query.
             Some(Named::Id(id)) => match TenantId::new(&id) {
                 Ok(id) => registry::find(id).await?,
@@ -212,49 +212,87 @@ impl Resolver for By {
 /// What `host` gives: nothing when it is a central domain, its first label when it is one level
 /// below a central domain and `subdomains` is set, and all of it when `domains` is set.
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {
-    let host = canonical(host);
+    let host = Host::of_request(host);
     let central = central_domains();
     if central.contains(&host) {
         return Ok(None);
     }
 
     // One central domain can be below another, so the host is tried against each of them.
-    let below = |central: &String| host.strip_suffix(central.as_str())?.strip_suffix('.');
-    let label = central
-        .iter()
-        .filter_map(below)
-        .find(|label| !label.contains('.'));
+    let label = central.iter().find_map(|central| host.label_below(central));
     match label {
-        Some(label) if subdomains => Ok(Some(Named::Domain(label.to_owned()))),
+        Some(label) if subdomains => Ok(Some(Named::Domain(label))),
         _ if domains => Ok(Some(Named::Domain(host))),
         _ => Err(Error::Unidentified),
     }
 }
 
-/// The host of `url`, without its port.
-/// The domains that serve the application itself, each as [`canonical`] gives it:
-/// `CENTRAL_DOMAINS`, or the host of `APP_URL`.
-pub(crate) fn central_domains() -> Vec<String> {
+/// The domains that serve the application itself: `CENTRAL_DOMAINS`, or the host of `APP_URL`.
+pub(crate) fn central_domains() -> Vec<Host> {
     let config = laravel::config();
     let tenancy = config.get::<Tenancy>();
     match tenancy.and_then(|tenancy| tenancy.central_domains.clone()) {
         Some(domains) => domains,
         None => host_of(&config.app.url)
-            .map(canonical)
+            .map(Host::of_request)
             .into_iter()
             .collect(),
     }
 }
 
-/// `host` as the `domains` table and the central domains hold a domain: in lower case, and
-/// without a dot at its end. So `Acme.Example.com.` is `acme.example.com`.
-pub(crate) fn canonical(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
+/// A host as the `domains` table and the central domains hold it: in lower case, and without a
+/// dot at its end. So `Acme.Example.com.` is `acme.example.com`. Two hosts compare only in this
+/// form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Host(String);
+
+impl Host {
+    /// The host of a request, or a domain to look up. A request's host can end in more than one
+    /// dot, so each of them goes.
+    pub(crate) fn of_request(host: &str) -> Self {
+        Self(host.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    /// `domain` as its writer means it: without the one dot that can end a full name. A second
+    /// dot stays, so [`is_a_name`](Self::is_a_name) refuses it.
+    pub(crate) fn written(domain: &str) -> Self {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+
+        Self(domain.to_ascii_lowercase())
+    }
+
+    /// Whether the host is a name: labels of 1 to 63 letters, digits, `-`, or `_`, with a `.`
+    /// between them, and 253 characters at most.
+    pub(crate) fn is_a_name(&self) -> bool {
+        let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+        let names_a_label =
+            |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(in_a_label);
+
+        self.0.len() <= 253 && self.0.split('.').all(names_a_label)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The first label of the host, when the host is one level below `central`. So `acme` of
+    /// `acme.example.com` below `example.com`.
+    fn label_below(&self, central: &Self) -> Option<Self> {
+        let label = self.0.strip_suffix(&central.0)?.strip_suffix('.')?;
+
+        (!label.contains('.')).then(|| Self(label.to_owned()))
+    }
+}
+
+impl From<Host> for String {
+    fn from(host: Host) -> Self {
+        host.0
+    }
 }
 
 /// The central domains that `CENTRAL_DOMAINS` names, with commas between them. An entry can have
 /// a port, as the host of `APP_URL` can.
-pub(crate) struct CentralDomains(pub(crate) Vec<String>);
+pub(crate) struct CentralDomains(pub(crate) Vec<Host>);
 
 impl FromStr for CentralDomains {
     type Err = String;
@@ -266,13 +304,14 @@ impl FromStr for CentralDomains {
                 Some((host, port)) if !entry.ends_with(']') => (host, Some(port)),
                 _ => (entry, None),
             };
-            let host = written(host);
+            let host = Host::written(host);
             let address = host
+                .as_str()
                 .strip_prefix('[')
                 .and_then(|host| host.strip_suffix(']'));
             let is_a_host = match address {
                 Some(address) => address.parse::<Ipv6Addr>().is_ok(),
-                None => names_a_host(&host),
+                None => host.is_a_name(),
             };
             let is_a_port = |port: &str| {
                 port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<NonZeroU16>().is_ok()
@@ -298,24 +337,7 @@ impl FromStr for CentralDomains {
     }
 }
 
-/// `domain` as its writer means it: in lower case, and without the one dot that can end a full
-/// name. A request host can have more dots at its end, so [`canonical`] removes each of them.
-pub(crate) fn written(domain: &str) -> String {
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
-
-    domain.to_ascii_lowercase()
-}
-
-/// Whether `host` is the name of a host: labels of 1 to 63 letters, digits, `-`, or `_`, with a
-/// `.` between them, and 253 characters at most.
-pub(crate) fn names_a_host(host: &str) -> bool {
-    let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-    let names_a_label =
-        |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(in_a_label);
-
-    host.len() <= 253 && host.split('.').all(names_a_label)
-}
-
+/// The host of `url`, without its port.
 fn host_of(url: &str) -> Option<&str> {
     let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
     let host = authority

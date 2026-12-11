@@ -147,8 +147,52 @@ pub(crate) async fn register(id: &TenantId, tenant: Option<&Tenant>) -> laravel:
         connection = copied;
     }
     manager.add_connection(name.clone(), connection);
+    if let Err(error) = DatabaseName::of(&manager.connection(&name)?) {
+        manager.remove_connection(&name);
+        return Err(error.into());
+    }
 
     Ok(name)
+}
+
+/// The name of a tenant's database on its server, short enough that the server keeps it whole.
+/// PostgreSQL cuts a name after 63 bytes, so a longer name could reach the database of the tenant
+/// whose name is the cut one. MySQL and MariaDB refuse a name over 64 characters.
+struct DatabaseName(String);
+
+impl DatabaseName {
+    /// The database that `connection` names. Returns `None` for SQLite, whose file has no such
+    /// limit, and for a connection that isn't a URL, which names no database that Tenantry reads.
+    fn of(connection: &AnyConnection) -> Result<Option<Self>, Error> {
+        let driver = connection.driver();
+        if driver == Driver::Sqlite {
+            return Ok(None);
+        }
+        let Source::Url(url) = &connection.configuration().source else {
+            return Ok(None);
+        };
+        let name = database_of(url).ok_or(Error::NotAUrl)?;
+        let (length, limit) = match driver {
+            Driver::Postgres => (name.len(), 63),
+            _ => (name.chars().count(), 64),
+        };
+        if length > limit {
+            return Err(Error::LongDatabaseName {
+                database: name.to_owned(),
+                limit,
+            });
+        }
+
+        Ok(Some(Self(name.to_owned())))
+    }
+
+    /// The name, quoted for a statement on a server of `driver`.
+    fn quoted(&self, driver: Driver) -> String {
+        match driver {
+            Driver::Postgres | Driver::Sqlite => format!("\"{}\"", self.0.replace('"', "\"\"")),
+            Driver::MySql | Driver::MariaDb => format!("`{}`", self.0.replace('`', "``")),
+        }
+    }
 }
 
 /// The framework gives each running test a numbered copy of the application's database, such as
@@ -366,39 +410,26 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
         return Ok(());
     };
     let created = async {
-        // PostgreSQL cuts a longer name, so two tenants could get one database.
-        let (length, limit) = match connection.driver() {
-            Driver::Postgres => (database.len(), 63),
-            _ => (database.chars().count(), 64),
-        };
-        if length > limit {
-            return Err(Error::LongDatabaseName {
-                database: database.clone(),
-                limit,
-            }
-            .into());
-        }
+        let quoted = database.quoted(connection.driver());
         if connection.driver() != Driver::Postgres {
-            let sql = format!(
-                "CREATE DATABASE IF NOT EXISTS {}",
-                quote(connection, &database)
-            );
+            let sql = format!("CREATE DATABASE IF NOT EXISTS {quoted}");
             return statement(&server, sql).await;
         }
 
         // PostgreSQL has no `IF NOT EXISTS` here. Another process can create the database between
         // the check and the statement, so check again when the statement fails.
+        let name = database.0.as_str();
         let exists = async || {
             let found = db::query!(
                 &server,
-                "SELECT datname::text FROM pg_database WHERE datname = {database}"
+                "SELECT datname::text FROM pg_database WHERE datname = {name}"
             );
             Ok::<_, laravel::Error>(!found.select_as::<String>().await?.is_empty())
         };
         if exists().await? {
             return Ok(());
         }
-        let sql = format!("CREATE DATABASE {}", quote(connection, &database));
+        let sql = format!("CREATE DATABASE {quoted}");
         match statement(&server, sql).await {
             Err(error) if !exists().await? => Err(error),
             _ => Ok(()),
@@ -449,7 +480,7 @@ pub(crate) async fn destroy(id: &TenantId, tenant: &Tenant) -> laravel::Result<(
     };
     let sql = format!(
         "DROP DATABASE IF EXISTS {}{force}",
-        quote(&connection, &database)
+        database.quoted(connection.driver())
     );
     let dropped = statement(&server, sql).await;
     server.close().await;
@@ -458,18 +489,18 @@ pub(crate) async fn destroy(id: &TenantId, tenant: &Tenant) -> laravel::Result<(
 }
 
 /// A connection to the server of `connection`, on a database that every server has, and the name
-/// of the database that `connection` uses. Returns `None` when `connection` isn't a URL.
-fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, String)>> {
+/// of the database that `connection` uses. Returns `None` for SQLite, and when `connection` isn't
+/// a URL.
+fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, DatabaseName)>> {
+    let Some(database) = DatabaseName::of(connection)? else {
+        return Ok(None);
+    };
     let always_there = match connection.driver() {
         Driver::Postgres => "postgres",
         // Every MySQL and MariaDB account can open this database.
         Driver::MySql | Driver::MariaDb => "information_schema",
         Driver::Sqlite => return Ok(None),
     };
-    let Source::Url(url) = &connection.configuration().source else {
-        return Ok(None);
-    };
-    let database = database_of(url).ok_or(Error::NotAUrl)?.to_owned();
 
     let mut server = retarget(connection.configuration(), |url| {
         with_database(url, always_there)
@@ -479,13 +510,6 @@ fn server(connection: &AnyConnection) -> laravel::Result<Option<(AnyConnection, 
     server.max_connections = 1;
 
     Ok(Some((db::manager().connect(server)?, database)))
-}
-
-fn quote(connection: &AnyConnection, database: &str) -> String {
-    match connection.driver() {
-        Driver::Postgres | Driver::Sqlite => format!("\"{}\"", database.replace('"', "\"\"")),
-        Driver::MySql | Driver::MariaDb => format!("`{}`", database.replace('`', "``")),
-    }
 }
 
 #[expect(

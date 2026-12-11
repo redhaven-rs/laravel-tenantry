@@ -11,8 +11,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::identify::{self, Host};
 use crate::tenant::{self, Scope};
-use crate::{Error, TenantId, central, database, identify};
+use crate::{Error, TenantId, central, database};
 
 /// A tenant of the application.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -191,9 +192,14 @@ pub async fn find_or_fail(id: impl Into<TenantId>) -> laravel::Result<Tenant> {
 ///
 /// Returns an error when the query fails.
 pub async fn for_domain(domain: &str) -> laravel::Result<Option<Tenant>> {
+    for_host(&Host::of_request(domain)).await
+}
+
+/// The tenant whose domains hold `host`.
+pub(crate) async fn for_host(host: &Host) -> laravel::Result<Option<Tenant>> {
     let served = db::table("domains")
         .select(["tenant_id"])
-        .filter(col("domain").eq(identify::canonical(domain)));
+        .filter(col("domain").eq(host.as_str()));
 
     Ok(load(Some(col("tenants.id").is_in(served))).await?.pop())
 }
@@ -316,7 +322,10 @@ impl Create {
             Some(id) => id,
             None => TenantId::new(&str::uuid().to_string())?,
         };
-        let domains = self.domains.iter().map(|domain| served(domain));
+        let domains = self
+            .domains
+            .iter()
+            .map(|domain| served(domain).map(String::from));
         let tenant = Tenant {
             id: id.clone(),
             data: self.data,
@@ -585,15 +594,20 @@ pub async fn add_domain(
     known(id.clone()).await?;
     central(|| async {
         let domains = || db::table("domains");
-        if domains().filter(col("domain").eq(&domain)).exists().await? {
-            return Err(Error::DomainTaken { domain }.into());
+        let taken = || Error::DomainTaken {
+            domain: domain.as_str().to_owned(),
+        };
+        if domains()
+            .filter(col("domain").eq(domain.as_str()))
+            .exists()
+            .await?
+        {
+            return Err(taken().into());
         }
-        let added = domains().insert(values! { domain: &domain, tenant_id: id.as_str() });
+        let added = domains().insert(values! { domain: domain.as_str(), tenant_id: id.as_str() });
         match added.await {
             // Another call can add the domain between the check and the insert.
-            Err(error) if db::is_unique_violation(&error) => {
-                Err(Error::DomainTaken { domain }.into())
-            }
+            Err(error) if db::is_unique_violation(&error) => Err(taken().into()),
             added => added.map(drop),
         }
     })
@@ -616,7 +630,7 @@ pub async fn remove_domain(
 ) -> laravel::Result<Tenant> {
     let id = id.into();
     let written = domain.as_ref();
-    let domain = identify::canonical(written);
+    let domain = Host::of_request(written);
     known(id.clone()).await?;
     let removed = central(|| async {
         let remove = |domain: &str| {
@@ -626,13 +640,16 @@ pub async fn remove_domain(
         // A row from before Tenantry checked each domain holds the text as it was written. One
         // call removes one row, so such a row goes first.
         match remove(written).await? {
-            0 => remove(&domain).await,
+            0 => remove(domain.as_str()).await,
             removed => Ok(removed),
         }
     })
     .await?;
     if removed == 0 {
-        return Err(Error::UnknownDomain { domain }.into());
+        return Err(Error::UnknownDomain {
+            domain: domain.into(),
+        }
+        .into());
     }
 
     updated(id).await
@@ -641,13 +658,17 @@ pub async fn remove_domain(
 /// Returns `domain` as the `domains` table holds a domain that serves a tenant. The domain must
 /// be text that the host of a request can be. A central domain can't serve a tenant, because
 /// identification gives it to the application itself.
-fn served(domain: &str) -> Result<String, Error> {
-    let domain = identify::written(domain);
-    if !identify::names_a_host(&domain) {
-        return Err(Error::InvalidDomain { domain });
+fn served(domain: &str) -> Result<Host, Error> {
+    let domain = Host::written(domain);
+    if !domain.is_a_name() {
+        return Err(Error::InvalidDomain {
+            domain: domain.into(),
+        });
     }
     if identify::central_domains().contains(&domain) {
-        return Err(Error::CentralDomain { domain });
+        return Err(Error::CentralDomain {
+            domain: domain.into(),
+        });
     }
 
     Ok(domain)
