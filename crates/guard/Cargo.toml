@@ -1,0 +1,20 @@
+[package]
+name = "laravel-tenantry-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The SQL check of laravel-tenantry: it stops a statement on a tenant table that doesn't filter on the tenant."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "multi-tenancy", "tenant", "sql"]
+categories = ["database"]
+
+# Only SQL. The compiler keeps tenants and the framework out of this crate.
+[dependencies]
+sqlparser = { version = "0.64", features = ["visitor"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

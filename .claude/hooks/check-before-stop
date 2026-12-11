@@ -8,12 +8,15 @@ if [ "$(jq -r '.stop_hook_active // false' <<<"$input")" = true ]; then
   exit 0
 fi
 cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
-if grep -rqF 'changed by cargo-mutants' src; then
+# A target folder that other checkouts share holds their test binaries and their SQLite files. Cargo
+# can run another checkout's binary, and two runs delete each other's files.
+export CARGO_TARGET_DIR="$PWD/target"
+if grep -rqF 'changed by cargo-mutants' src crates; then
   # cargo-mutants is testing a mutant in place, and puts the code back after it.
   exit 0
 fi
 
-paths=(src tests database build.rs Cargo.toml clippy.toml scripts)
+paths=(src crates tests database build.rs Cargo.toml clippy.toml scripts)
 changed=$(git status --porcelain -- "${paths[@]}")
 state=$({ git rev-parse HEAD; git diff HEAD -- "${paths[@]}"; git status --porcelain -- "${paths[@]}"; } | sha256sum)
 stamp="$(git rev-parse --git-dir)/tenantry-checked"

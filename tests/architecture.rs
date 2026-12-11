@@ -21,11 +21,17 @@ const LAYERS: [&str; 8] = [
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
-const SURFACES: [(&str, &[&str], &str); 4] = [
+const SURFACES: [(&str, &[&str], &str); 5] = [
     (
         "sqlparser",
+        &[],
+        "Only the crate `laravel-tenantry-guard` parses SQL. Ask its `Guard` instead of parsing \
+         the SQL again.",
+    ),
+    (
+        "laravel_tenantry_guard",
         &["guard"],
-        "Only the guard parses SQL. Ask the guard instead of parsing the SQL again.",
+        "`src/guard.rs` is the one way in to the guard crate. Add what you need there.",
     ),
     (
         "laravel_database",
@@ -138,19 +144,19 @@ fn only_registry_identify_and_impersonation_turn_off_the_guard() {
 }
 
 #[test]
-fn src_gets_no_new_comments() {
+fn the_library_gets_no_new_comments() {
     let found = comments();
     let count = found.len();
     assert!(
         count <= COMMENTS,
-        "\nsrc/ has {count} `//` comments, and `COMMENTS` in tests/architecture.rs allows \
+        "\nThe library crates have {count} `//` comments, and `COMMENTS` in tests/architecture.rs allows \
          {COMMENTS}:\n{}\nPut the fact of each new comment in a name, a type, or a test that \
          fails without it. Then delete the comment.\n",
         found.join("\n"),
     );
     assert!(
         count >= COMMENTS,
-        "\nsrc/ has {count} `//` comments now. Lower `COMMENTS` in tests/architecture.rs to \
+        "\nThe library crates have {count} `//` comments now. Lower `COMMENTS` in tests/architecture.rs to \
          {count}, so that no new comment takes the free place.\n"
     );
 }
@@ -190,6 +196,24 @@ fn the_lifecycle_model_names_functions_that_src_has() {
         "\ntests/lifecycle.rs models {}, which src/ no longer has. Change the steps of the model \
          to match the code, then name the functions that they model now.\n",
         missing.join(", "),
+    );
+}
+
+#[test]
+fn the_guard_crate_has_the_lints_of_the_library() {
+    let lints = |file: &str| {
+        let text = fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|_| panic!("{file} is readable"));
+        let start = text.find("#![warn(").expect("the lints of the library");
+        let end = start + text[start..].find(")]").expect("the end of the lints");
+        text[start..end].to_owned()
+    };
+
+    assert_eq!(
+        lints("crates/guard/src/lib.rs"),
+        lints("src/lib.rs"),
+        "\nThe lints at the top of crates/guard/src/lib.rs differ from those of src/lib.rs. Give \
+         both library crates the same list.\n"
     );
 }
 
@@ -272,11 +296,16 @@ fn files() -> Vec<(String, String)> {
     files
 }
 
-/// Each `//` comment of `src/`, as `src/tenant.rs:12`. A doc comment doesn't count, and neither
-/// does `//` in a string.
+/// Each `//` comment of the library crates, as `src/tenant.rs:12`. A doc comment doesn't count,
+/// and neither does `//` in a string.
 fn comments() -> Vec<String> {
     let mut found = Vec::new();
-    for (module, text) in files() {
+    let guard = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/guard/src/lib.rs");
+    let guard = fs::read_to_string(guard).expect("crates/guard/src/lib.rs is readable");
+    let files = files()
+        .into_iter()
+        .map(|(module, text)| (format!("src/{module}.rs"), text));
+    for (file, text) in files.chain([("crates/guard/src/lib.rs".to_owned(), guard)]) {
         let tokens: TokenStream = text.parse().expect("a file of src/ lexes");
         let mut literals = Vec::new();
         literal_spans(tokens, &mut literals);
@@ -296,7 +325,7 @@ fn comments() -> Vec<String> {
                 })
             };
             if line.match_indices("//").any(|found| is_a_comment(&found)) {
-                found.push(format!("src/{module}.rs:{}", index + 1));
+                found.push(format!("{file}:{}", index + 1));
             }
         }
     }

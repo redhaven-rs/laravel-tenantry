@@ -2244,15 +2244,23 @@ dependencies = [
  "form_urlencoded",
  "laravel-rust",
  "laravel-rust-database",
+ "laravel-tenantry-guard",
  "proc-macro2",
  "proptest",
  "serde",
  "serde_json",
- "sqlparser",
  "stateright",
  "syn 2.0.119",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "laravel-tenantry-guard"
+version = "0.2.0"
+dependencies = [
+ "proptest",
+ "sqlparser",
 ]
 
 [[package]]
