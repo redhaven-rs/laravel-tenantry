@@ -1,5 +1,7 @@
 mod common;
 
+use common::tenant_id;
+
 use std::future::IntoFuture;
 
 use common::{Note, assert_stopped, statements, with_databases as create};
@@ -14,15 +16,15 @@ async fn bodies() -> laravel::Result<Vec<String>> {
 
 #[laravel::test(app = create)]
 async fn migrate_runs_the_pending_migrations_of_a_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
-    assert_eq!(migrate("acme").await?, 0);
+    tenants::create().id(tenant_id("acme")).await?;
+    assert_eq!(migrate(tenant_id("acme")).await?, 0);
 
     // Only a tenant in the `tenants` table gets a database.
-    assert_stopped!(Error::UnknownTenant { .. }, [migrate("globex")]);
+    assert_stopped!(Error::UnknownTenant { .. }, [migrate(tenant_id("globex"))]);
     assert!(db::manager().connection("tenant_globex").is_err());
 
-    assert_eq!(run("acme", bodies).await?, [""; 0]);
-    assert!(run("globex", bodies).await.is_err());
+    assert_eq!(run(tenant_id("acme"), bodies).await?, [""; 0]);
+    assert!(run(tenant_id("globex"), bodies).await.is_err());
     assert!(bodies().await.is_err());
     Ok(())
 }
@@ -31,13 +33,13 @@ async fn migrate_runs_the_pending_migrations_of_a_tenant(_app: Application) -> l
 async fn work_as_a_tenant_migrates_only_a_tenant_that_exists(
     _app: Application,
 ) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
     // A process that didn't create the tenant reads its row when work enters it.
     db::manager().remove_connection("tenant_acme");
 
     assert_stopped!(
         Error::UnknownTenant { .. },
-        [run("acme", || migrate("globex"))]
+        [run(tenant_id("acme"), || migrate(tenant_id("globex")))]
     );
     assert!(db::manager().connection("tenant_globex").is_err());
     Ok(())
@@ -49,13 +51,13 @@ async fn work_reads_the_row_of_its_tenant_once_to_reach_its_database(
 ) -> laravel::Result<()> {
     let connection =
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
     // A process that didn't create the tenant has no connection to its database.
     db::manager().remove_connection("tenant_acme");
 
-    assert_eq!(run("acme", connection).await?, "tenant_acme");
+    assert_eq!(run(tenant_id("acme"), connection).await?, "tenant_acme");
     let statements = statements();
-    assert_eq!(run("acme", connection).await?, "tenant_acme");
+    assert_eq!(run(tenant_id("acme"), connection).await?, "tenant_acme");
     // The connection stays, so the second work sends nothing to the central database.
     assert_eq!(*statements.lock().unwrap(), [""; 0]);
     Ok(())
@@ -66,8 +68,8 @@ async fn a_second_create_keeps_the_connection_of_the_first(
     _app: Application,
 ) -> laravel::Result<()> {
     let (one, two) = tokio::join!(
-        tenants::create().id("twin").into_future(),
-        tenants::create().id("twin").into_future()
+        tenants::create().id(tenant_id("twin")).into_future(),
+        tenants::create().id(tenant_id("twin")).into_future()
     );
 
     let stopped: Vec<_> = [one, two].into_iter().filter_map(Result::err).collect();
@@ -76,35 +78,38 @@ async fn a_second_create_keeps_the_connection_of_the_first(
         stopped[0].downcast_ref(),
         Some(Error::TenantExists { .. })
     ));
-    assert_eq!(run("twin", bodies).await?, [""; 0]);
+    assert_eq!(run(tenant_id("twin"), bodies).await?, [""; 0]);
     Ok(())
 }
 
 #[laravel::test(app = create)]
 async fn each_tenant_reads_and_writes_its_own_database(_app: Application) -> laravel::Result<()> {
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
     tenants::create().id(42).await?;
 
-    run("acme", || create!(Note { body: "Buy anvils" })).await?;
+    run(tenant_id("acme"), || create!(Note { body: "Buy anvils" })).await?;
     run(42, || {
         create!(Note {
             body: "Sell anvils"
         })
     })
     .await?;
-    run("acme", || {
+    run(tenant_id("acme"), || {
         create!(Note {
             body: "Paint tunnel"
         })
     })
     .await?;
 
-    assert_eq!(run("acme", bodies).await?, ["Buy anvils", "Paint tunnel"]);
+    assert_eq!(
+        run(tenant_id("acme"), bodies).await?,
+        ["Buy anvils", "Paint tunnel"]
+    );
     assert_eq!(run(42, bodies).await?, ["Sell anvils"]);
     // The closure builds the query as the tenant, so the query uses the tenant's database.
-    assert_eq!(run("acme", || Note::query().count()).await?, 2);
+    assert_eq!(run(tenant_id("acme"), || Note::query().count()).await?, 2);
     assert_eq!(run(42, || db::table("notes").count()).await?, 1);
-    let (acme, other) = tokio::join!(run("acme", bodies), run(42, bodies));
+    let (acme, other) = tokio::join!(run(tenant_id("acme"), bodies), run(42, bodies));
     assert_eq!((acme?.len(), other?.len()), (2, 1));
     Ok(())
 }
@@ -119,14 +124,14 @@ async fn the_default_connection_follows_the_tenant(_app: Application) -> laravel
         || async { Ok::<_, laravel::Error>(db::default_connection()?.name().to_owned()) };
 
     for id in ["acme", "42", "007"] {
-        tenants::create().id(id).await?;
+        tenants::create().id(tenant_id(id)).await?;
     }
 
     assert_eq!(connection().await?, "app");
-    run("acme", || async {
+    run(tenant_id("acme"), || async {
         assert_eq!(connection().await?, "tenant_acme");
         assert_eq!(run(42, connection).await?, "tenant_42");
-        assert_eq!(run("007", connection).await?, "tenant_007");
+        assert_eq!(run(tenant_id("007"), connection).await?, "tenant_007");
         assert_eq!(central(connection).await?, "app");
         assert_eq!(laravel::task::spawn(connection()).await??, "tenant_acme");
         assert_eq!(connection().await?, "tenant_acme");
@@ -151,12 +156,12 @@ async fn a_test_has_its_own_copy_of_each_tenants_database(
             .scalar::<String>()
             .await
     };
-    tenants::create().id("acme").await?;
+    tenants::create().id(tenant_id("acme")).await?;
 
     // The framework gives each running test a numbered copy of the application's database.
     let central = database().await?.expect("the application has a database");
     let copy = central.rsplit('_').next().unwrap();
-    let tenant = run("acme", database).await?;
+    let tenant = run(tenant_id("acme"), database).await?;
     assert_eq!(tenant, Some(format!("tenant_acme_unit_{copy}")));
     Ok(())
 }
@@ -178,20 +183,20 @@ async fn a_database_name_that_the_server_cannot_hold_stops_the_create(
             .scalar::<String>()
             .await
     };
-    tenants::create().id("a").await?;
-    let named = run("a", database)
+    tenants::create().id(tenant_id("a")).await?;
+    let named = run(tenant_id("a"), database)
         .await?
         .expect("the tenant has a database");
     // The rest of a name is the prefix, and the part that numbers the test's copy.
     let rest = named.len() - 1;
 
-    let longest = "b".repeat(limit - rest);
+    let longest = tenant_id("b".repeat(limit - rest));
     tenants::create().id(&longest).await?;
     assert_eq!(
         run(&longest, database).await?.map(|name| name.len()),
         Some(limit)
     );
-    let long = "c".repeat(limit - rest + 1);
+    let long = tenant_id("c".repeat(limit - rest + 1));
     assert_stopped!(
         Error::LongDatabaseName { .. },
         [tenants::create().id(&long)]

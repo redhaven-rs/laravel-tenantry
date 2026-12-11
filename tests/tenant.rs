@@ -1,5 +1,7 @@
 mod common;
 
+use common::tenant_id;
+
 use common::{Project, User, assert_stopped, names, seed};
 use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
@@ -7,9 +9,10 @@ use laravel::model::create;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantEntered, TenantLeft, TenantryServiceProvider, central, channel, id, in_tenant, is,
-    key, path, run, scope, tenants,
+    Error, TenantEntered, TenantId, TenantLeft, TenantryServiceProvider, central, channel, id,
+    in_tenant, is, key, path, run, scope, tenants,
 };
+use serde_json::json;
 
 /// The names of the current tenant's projects.
 async fn ours() -> laravel::Result<Vec<String>> {
@@ -24,7 +27,10 @@ async fn ours() -> laravel::Result<Vec<String>> {
 )]
 async fn id_returns_the_tenant_that_the_work_runs_as(_app: Application) -> laravel::Result<()> {
     assert_eq!(run(7, || async { id::<i64>() }).await?, 7);
-    assert_eq!(run("acme", || async { id::<String>() }).await?, "acme");
+    assert_eq!(
+        run(tenant_id("acme"), || async { id::<String>() }).await?,
+        "acme"
+    );
 
     assert_stopped!(Error::NoTenant, [async { id::<i64>() }]);
     assert_stopped!(Error::NoTenant, [central(|| async { id::<i64>() })]);
@@ -32,7 +38,7 @@ async fn id_returns_the_tenant_that_the_work_runs_as(_app: Application) -> larav
     assert_stopped!(Error::NoTenant, [run(7, || spawned)]);
     assert_stopped!(
         Error::MismatchedId { .. },
-        [run("acme", || async { id::<i64>() })]
+        [run(tenant_id("acme"), || async { id::<i64>() })]
     );
     Ok(())
 }
@@ -64,7 +70,7 @@ async fn scope_keeps_tenants_apart_without_the_guard(_app: Application) -> larav
         let projects = Project::query().filter(scope(Project::name));
         projects.pluck(Project::name).await
     };
-    assert_eq!(run("Gamma", named).await?, ["Gamma"]);
+    assert_eq!(run(tenant_id("Gamma"), named).await?, ["Gamma"]);
     Ok(())
 }
 
@@ -184,7 +190,7 @@ async fn a_job_runs_as_the_tenant_that_it_carries(app: Application) -> laravel::
 
 #[derive(Queueable)]
 struct ArchiveProjects {
-    tenant_id: String,
+    tenant_id: TenantId,
 }
 
 #[job]
@@ -203,14 +209,11 @@ impl ArchiveProjects {
 #[laravel::test(app = common::create)]
 async fn the_job_middleware_runs_a_job_as_its_tenant(app: Application) -> laravel::Result<()> {
     seed().await?;
-    let archive = |tenant_id: &str| ArchiveProjects {
-        tenant_id: tenant_id.to_owned(),
+    let archive = ArchiveProjects {
+        tenant_id: tenant_id("2"),
     };
 
-    app.job(archive("2")).await.assert_succeeded();
-    assert_eq!(names().await?, ["Alpha", "Beta", "Archived"]);
-
-    app.job(archive("a b")).await.assert_failed_with::<Error>();
+    app.job(archive).await.assert_succeeded();
     assert_eq!(names().await?, ["Alpha", "Beta", "Archived"]);
     Ok(())
 }
@@ -240,8 +243,8 @@ fn heard(of: &[&str]) -> Vec<String> {
 
 fn listening(app: ApplicationBuilder) -> ApplicationBuilder {
     app.with_events(|events, _| {
-        events.listen(async |event: Event<TenantEntered>| hear("entered", &event.id));
-        events.listen(async |event: Event<TenantLeft>| hear("left", &event.id));
+        events.listen(async |event: Event<TenantEntered>| hear("entered", event.id.as_str()));
+        events.listen(async |event: Event<TenantLeft>| hear("left", event.id.as_str()));
     })
 }
 
@@ -251,7 +254,7 @@ fn with_listeners() -> Application {
 
 #[laravel::test(app = with_listeners)]
 async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
-    run("acme", || run(7, || async { hear("work", "7") })).await;
+    run(tenant_id("acme"), || run(7, || async { hear("work", "7") })).await;
     central(|| async {}).await;
 
     assert_eq!(
@@ -268,8 +271,10 @@ async fn a_listener_hears_work_enter_and_leave_a_tenant(_app: Application) {
 
 #[laravel::test(app = with_listeners)]
 async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application) {
-    run("twice", || {
-        run("twice", || central(|| run("twice", || async {})))
+    run(tenant_id("twice"), || {
+        run(tenant_id("twice"), || {
+            central(|| run(tenant_id("twice"), || async {}))
+        })
     })
     .await;
 
@@ -291,14 +296,16 @@ async fn work_that_already_runs_as_the_tenant_enters_no_tenant(_app: Application
 )]
 async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application) {
     {
-        let mut dropped = std::pin::pin!(run("dropped", std::future::pending::<()>));
+        let mut dropped = std::pin::pin!(run(tenant_id("dropped"), std::future::pending::<()>));
         std::future::poll_fn(|context| {
             let _ = dropped.as_mut().poll(context);
             std::task::Poll::Ready(())
         })
         .await;
     }
-    let panicked = laravel::task::spawn(run("panicked", || async { panic!("the work fails") }));
+    let panicked = laravel::task::spawn(run(tenant_id("panicked"), || async {
+        panic!("the work fails")
+    }));
     assert!(panicked.await.is_err());
 
     // The listeners of the work that didn't end run in a task of their own.
@@ -322,7 +329,7 @@ async fn work_that_ends_before_its_end_still_leaves_its_tenant(_app: Application
     reason = "the test drops the work in a task outside the application"
 )]
 async fn work_dropped_outside_the_application_dispatches_nothing(_app: Application) {
-    let mut work = Box::pin(run("abandoned", std::future::pending::<()>));
+    let mut work = Box::pin(run(tenant_id("abandoned"), std::future::pending::<()>));
     std::future::poll_fn(|context| {
         let _ = work.as_mut().poll(context);
         std::task::Poll::Ready(())
@@ -347,7 +354,7 @@ fn with_listeners_and_databases() -> Application {
 
 #[laravel::test(app = with_listeners_and_databases)]
 async fn the_migrations_of_a_tenant_run_as_the_tenant(_app: Application) -> laravel::Result<()> {
-    tenants::create().id("built").await?;
+    tenants::create().id(tenant_id("built")).await?;
 
     assert_eq!(
         heard(&["built"]),
@@ -373,7 +380,7 @@ fn with_a_listener_that_migrates() -> Application {
 
 #[laravel::test(app = with_a_listener_that_migrates)]
 async fn a_listener_can_migrate_the_tenant_that_work_enters(_app: Application) {
-    let created = async { tenants::create().id("relisten").await };
+    let created = async { tenants::create().id(tenant_id("relisten")).await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     let relisten = created.expect("the migrations wait for themselves");
@@ -386,7 +393,7 @@ fn with_a_listener_that_creates() -> Application {
         .with_events(|events, _| {
             events.listen(
                 async |event: Event<TenantEntered>| match event.id.as_str() {
-                    "outer" => tenants::create().id("inner").await.map(drop),
+                    "outer" => tenants::create().id(tenant_id("inner")).await.map(drop),
                     _ => Ok(()),
                 },
             );
@@ -400,11 +407,11 @@ fn with_a_listener_that_creates() -> Application {
 
 #[laravel::test(app = with_a_listener_that_creates)]
 async fn a_listener_of_a_create_can_create_a_tenant(_app: Application) -> laravel::Result<()> {
-    let created = async { tenants::create().id("outer").await };
+    let created = async { tenants::create().id(tenant_id("outer")).await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     created.expect("the creates wait for each other")?;
-    assert!(tenants::find("inner").await?.is_some());
+    assert!(tenants::find(tenant_id("inner")).await?.is_some());
     Ok(())
 }
 
@@ -417,7 +424,7 @@ fn with_a_migration_that_migrates() -> Application {
 
 #[laravel::test(app = with_a_migration_that_migrates)]
 async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Result<()> {
-    let created = async { tenants::create().id("migrating").await };
+    let created = async { tenants::create().id(tenant_id("migrating")).await };
     let created = tokio::time::timeout(std::time::Duration::from_secs(10), created).await;
 
     let error = created
@@ -429,7 +436,7 @@ async fn a_migration_cannot_migrate_a_tenant(_app: Application) -> laravel::Resu
             .contains("one tenant's migrations run at a time"),
         "{error}"
     );
-    assert_eq!(tenants::find("migrating").await?, None);
+    assert_eq!(tenants::find(tenant_id("migrating")).await?, None);
     assert!(
         laravel::db::manager()
             .connection("tenant_migrating")
@@ -457,11 +464,16 @@ fn with_a_listener_that_never_ends() -> Application {
 async fn a_create_that_ends_before_its_end_keeps_no_tenant(
     _app: Application,
 ) -> laravel::Result<()> {
-    let created = async { tenants::create().id("unbuilt").domain("unbuilt.test").await };
+    let created = async {
+        tenants::create()
+            .id(tenant_id("unbuilt"))
+            .domain("unbuilt.test")
+            .await
+    };
     let created = tokio::time::timeout(std::time::Duration::from_millis(50), created).await;
 
     assert!(created.is_err(), "the listener ends");
-    assert_eq!(tenants::find("unbuilt").await?, None);
+    assert_eq!(tenants::find(tenant_id("unbuilt")).await?, None);
     assert_eq!(tenants::for_domain("unbuilt.test").await?, None);
     assert!(laravel::db::manager().connection("tenant_unbuilt").is_err());
     Ok(())
@@ -489,14 +501,17 @@ async fn spawn_keeps_the_tenant(_app: Application) -> laravel::Result<()> {
 
 #[laravel::test(app = common::create)]
 async fn an_id_keeps_its_text(_app: Application) -> laravel::Result<()> {
-    assert_eq!(run("007", || async { id::<String>() }).await?, "007");
-    assert_eq!(run("007", || async { id::<i64>() }).await?, 7);
+    assert_eq!(
+        run(tenant_id("007"), || async { id::<String>() }).await?,
+        "007"
+    );
+    assert_eq!(run(tenant_id("007"), || async { id::<i64>() }).await?, 7);
     assert_eq!(run(7, || async { id::<String>() }).await?, "7");
     Ok(())
 }
 
 #[laravel::test(app = common::create)]
-async fn an_id_that_cannot_name_a_database_is_refused(_app: Application) {
+fn an_id_that_cannot_name_a_database_is_refused(_app: Application) -> laravel::Result<()> {
     let long = "a".repeat(64);
     for id in [
         "",
@@ -506,19 +521,28 @@ async fn an_id_that_cannot_name_a_database_is_refused(_app: Application) {
         "acme.sqlite",
         &long,
     ] {
-        let error = laravel_tenantry::migrate(id).await.unwrap_err();
-        assert!(
-            matches!(error.downcast_ref(), Some(Error::InvalidId)),
-            "{id}: {error}"
-        );
+        let error = id.parse::<TenantId>().unwrap_err();
+        assert!(matches!(error, Error::InvalidId), "{id}: {error}");
         assert!(id.is_empty() || !error.to_string().contains(id), "{error}");
+        // A job that carries the ID reads it back through the same check.
+        assert!(
+            serde_json::from_value::<TenantId>(json!(id)).is_err(),
+            "{id}"
+        );
     }
+    assert_eq!(TenantId::new(&"a".repeat(63))?.as_str().len(), 63);
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
-#[should_panic(expected = "a tenant ID has 1 to 63 letters")]
-async fn run_panics_on_an_id_that_cannot_name_a_database(_app: Application) {
-    run("a b", || async {}).await;
+fn an_id_reads_and_writes_as_its_text(_app: Application) -> laravel::Result<()> {
+    let acme = tenant_id("acme");
+    assert_eq!(serde_json::to_value(&acme)?, json!("acme"));
+    assert_eq!(serde_json::from_value::<TenantId>(json!("acme"))?, acme);
+    assert_eq!(TenantId::from(-7), tenant_id("-7"));
+    assert_eq!(TenantId::from(&acme), acme);
+    assert_eq!(acme.to_string(), "acme");
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]
@@ -533,7 +557,7 @@ fn run_and_central_add_little_to_the_size_of_a_future(_app: Application) {
 #[laravel::test(app = common::create)]
 async fn key_and_path_belong_to_the_tenant(_app: Application) {
     assert_eq!(
-        run("acme", || async { key("settings") }).await,
+        run(tenant_id("acme"), || async { key("settings") }).await,
         "tenant:acme:settings"
     );
     assert_eq!(
@@ -541,7 +565,7 @@ async fn key_and_path_belong_to_the_tenant(_app: Application) {
         "tenants/7/photos/leak.png"
     );
     assert_eq!(
-        run("acme", || async { path("/photos") }).await,
+        run(tenant_id("acme"), || async { path("/photos") }).await,
         "tenants/acme/photos"
     );
 
@@ -553,7 +577,7 @@ async fn key_and_path_belong_to_the_tenant(_app: Application) {
 #[laravel::test(app = common::create)]
 async fn a_channel_belongs_to_the_tenant(_app: Application) {
     assert_eq!(
-        run("acme", || async { channel("orders.5") }).await,
+        run(tenant_id("acme"), || async { channel("orders.5") }).await,
         "tenants.acme.orders.5"
     );
     assert_eq!(central(|| async { channel("orders.5") }).await, "orders.5");
@@ -562,10 +586,10 @@ async fn a_channel_belongs_to_the_tenant(_app: Application) {
 
 #[laravel::test(app = common::create)]
 async fn is_checks_the_tenant_that_the_work_runs_as(_app: Application) {
-    assert!(run("acme", || async { is("acme") }).await);
+    assert!(run(tenant_id("acme"), || async { is("acme") }).await);
     assert!(run(7, || async { is(7) && is("7") }).await);
 
-    assert!(!run("acme", || async { is("globex") }).await);
+    assert!(!run(tenant_id("acme"), || async { is("globex") }).await);
     assert!(!central(|| async { is("acme") }).await);
     assert!(!is("acme"));
 }

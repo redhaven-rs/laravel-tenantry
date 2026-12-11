@@ -48,13 +48,14 @@ An application that calls only `tenant_table` gets no tables, no middleware, and
 `run` takes a tenant ID and a closure, and runs the closure's work as that tenant. `central` runs work that spans tenants, such as an admin report. The innermost `run` or `central` decides.
 
 ```rust
-use laravel_tenantry::{central, run};
+use laravel_tenantry::{TenantId, central, run};
 
-let projects = run("acme", || Project::ours().get()).await?;
+let acme: TenantId = "acme".parse()?;
+let projects = run(&acme, || Project::ours().get()).await?;
 let total = central(|| Project::query().count()).await?;
 ```
 
-A tenant ID is a string or an integer. It has 1 to 63 letters, digits, `-`, or `_`, because it names a database. `run` panics on any other ID.
+A tenant ID is a `TenantId`. It has 1 to 63 letters, digits, `-`, or `_`, because it names a database. `parse` checks the text once, and returns `Error::InvalidId` for any other text. An integer is always an ID, so `run(7, ..)` needs no `parse`. Each function that takes an ID takes a `TenantId` or an integer, and `Tenant::id` and the events hold a `TenantId`.
 
 Inside a tenant:
 
@@ -101,7 +102,7 @@ route.middleware(require_tenant).group(|route| {
 For any other way, write a resolver:
 
 ```rust
-use laravel_tenantry::{Resolver, Tenant, tenants};
+use laravel_tenantry::{Resolver, Tenant, TenantId, tenants};
 
 struct ByApiKey;
 
@@ -111,7 +112,7 @@ impl Resolver for ByApiKey {
             return Ok(None);
         };
 
-        tenants::find_or_fail(tenant).await.map(Some)
+        tenants::find_or_fail(tenant.parse::<TenantId>()?).await.map(Some)
     }
 }
 ```
@@ -129,10 +130,11 @@ Things to know:
 `laravel_tenantry::tenants` reads and writes the `tenants` and `domains` tables. They are always in the application's own database.
 
 ```rust
-use laravel_tenantry::tenants;
+use laravel_tenantry::{TenantId, tenants};
 
+let id: TenantId = "acme".parse()?;
 let acme = tenants::create()
-    .id("acme")
+    .id(&id)
     .domain("acme.example.com")
     .data(json!({ "name": "Acme", "plan": "pro" }))
     .await?;
@@ -140,15 +142,15 @@ let acme = tenants::create()
 let name: Option<String> = acme.get("name");
 
 tenants::all().await?;
-tenants::find("acme").await?;                    // Option<Tenant>
-tenants::find_or_fail("acme").await?;            // a 404 without the tenant
+tenants::find(&id).await?;                       // Option<Tenant>
+tenants::find_or_fail(&id).await?;               // a 404 without the tenant
 tenants::for_domain("acme.example.com").await?;  // Option<Tenant>
 
-tenants::add_domain("acme", "shop.acme.com").await?;
-tenants::remove_domain("acme", "acme.example.com").await?;
-tenants::update("acme", |data| data["plan"] = json!("pro")).await?;
+tenants::add_domain(&id, "shop.acme.com").await?;
+tenants::remove_domain(&id, "acme.example.com").await?;
+tenants::update(&id, |data| data["plan"] = json!("pro")).await?;
 
-tenants::delete("acme").await?;
+tenants::delete(&id).await?;
 ```
 
 Without `.id`, the tenant gets a new UUID as its ID, and `create` returns it in `Tenant::id`:
@@ -213,8 +215,8 @@ Things to know:
 `tenants::down` takes one tenant down for maintenance. Each request for that tenant then gets a 503. `tenants::up` brings the tenant back.
 
 ```rust
-tenants::down("acme").await?;
-tenants::up("acme").await?;
+tenants::down(&acme.id).await?;
+tenants::up(&acme.id).await?;
 ```
 
 `run` still works for a tenant that is down. So a job or a command can migrate or repair the tenant in that time. `Tenant::down` holds the state.
@@ -224,12 +226,13 @@ tenants::up("acme").await?;
 A user of the central application can log in as a user of a tenant, without that user's password. The central application makes a token and sends its user to the tenant. The tenant trades the token for the user to log in.
 
 ```rust
-use laravel_tenantry::{impersonation, tenants};
+use laravel_tenantry::{TenantId, impersonation, tenants};
 
 /// On the central application: send the admin to the tenant, as the user.
 pub async fn store(Params((tenant, user_id)): Params<(String, i64)>) -> laravel::Result<Redirect> {
+    let tenant: TenantId = tenant.parse()?;
     let token = impersonation::start(&tenant, user_id, "/dashboard").await?;
-    let tenant = tenants::find_or_fail(&tenant).await?;
+    let tenant = tenants::find_or_fail(tenant).await?;
 
     Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}")).unwrap_or_default()))
 }
@@ -283,11 +286,11 @@ In `central`, `scope` matches every row. Outside both `run` and `central`, it ma
 `scope` reads the tenant when you call it. `run` calls its closure inside the tenant, so build the query in the closure:
 
 ```rust
-run(tenant.id, || Project::ours().get()).await?;
+run(&tenant.id, || Project::ours().get()).await?;
 
 // This query was built before `run`, so `scope` saw no tenant, and the query fails.
 let query = Project::ours();
-run(tenant.id, || query.get()).await?;
+run(&tenant.id, || query.get()).await?;
 ```
 
 ### Relationships
@@ -479,7 +482,7 @@ A job doesn't get the tenant of the code that dispatches it. Give the job the te
 ```rust
 #[derive(Queueable)]
 pub struct ArchiveProjects {
-    pub tenant_id: String,
+    pub tenant_id: laravel_tenantry::TenantId,
 }
 
 #[job]
@@ -511,8 +514,9 @@ Tenantry doesn't carry the tenant for you. The framework copies the context valu
 Create a tenant, create its data inside `run`, and send requests to its domain:
 
 ```rust
-tenants::create().id("acme").domain("acme.test").await?;
-let anvil = run("acme", || Project::factory().create()).await?;
+let acme: TenantId = "acme".parse()?;
+tenants::create().id(&acme).domain("acme.test").await?;
+let anvil = run(&acme, || Project::factory().create()).await?;
 
 app.get("http://acme.test/api/projects")
     .await
@@ -532,7 +536,7 @@ On MariaDB 11.6.2 or later, turn off `innodb_snapshot_isolation` on the test ser
 storage::fake("local")?;
 storage::fake("public")?;
 
-tenants::delete("acme").await?;
+tenants::delete(&acme).await?;
 ```
 
 Point a database assertion at the tenant's connection, which is `tenant_` and the ID:

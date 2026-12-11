@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::tenant_id;
+
 use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::ops::RangeInclusive;
@@ -25,7 +27,7 @@ use laravel::model::create;
 use laravel::prelude::*;
 use laravel::testing::prelude::*;
 use laravel_tenantry::{
-    Error, TenantryServiceProvider, by, central, id, migrate, run, scope, tenants,
+    Error, TenantId, TenantryServiceProvider, by, central, id, migrate, run, scope, tenants,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -206,14 +208,14 @@ impl Deployment {
     }
 
     /// Whether the database of tenant `id` still holds something.
-    async fn left(&self, id: &str) -> laravel::Result<bool> {
+    async fn left(&self, id: &TenantId) -> laravel::Result<bool> {
         let database = format!("{}{id}", self.prefix());
 
         Ok(self.holding().await?.contains(&database))
     }
 
     /// Drops the database of tenant `id`, as a person does by hand.
-    async fn drop_by_hand(&self, id: &str) -> laravel::Result<()> {
+    async fn drop_by_hand(&self, id: &TenantId) -> laravel::Result<()> {
         let server = self
             .server()
             .expect("only a server keeps a table without its record");
@@ -269,18 +271,18 @@ where
 async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::Result<()> {
     let deployment = Deployment::new("drop");
     let test = async |_| {
-        tenants::create().id("acme").await?;
-        run("acme", || create!(Note { body: "old" })).await?;
+        tenants::create().id(tenant_id("acme")).await?;
+        run(tenant_id("acme"), || create!(Note { body: "old" })).await?;
         let other = another_process("acme")?;
         let read = || other.query("SELECT count(*) FROM notes").scalar::<i64>();
         assert_eq!(read().await?, Some(1));
 
-        tenants::delete("acme").await?;
-        assert!(!deployment.left("acme").await?);
+        tenants::delete(tenant_id("acme")).await?;
+        assert!(!deployment.left(&tenant_id("acme")).await?);
         assert!(db::manager().connection("tenant_acme").is_err());
 
-        tenants::create().id("acme").await?;
-        assert_eq!(run("acme", notes).await?, 0);
+        tenants::create().id(tenant_id("acme")).await?;
+        assert_eq!(run(tenant_id("acme"), notes).await?, 0);
         // The server ended the other process's connection when it dropped the database, so the
         // first statement on it can fail. The next one gets a new connection.
         if read().await.is_err() {
@@ -298,15 +300,18 @@ async fn delete_drops_the_database_and_a_new_tenant_starts_empty() -> laravel::R
 async fn changes_to_one_tenant_at_the_same_moment_all_stay() -> laravel::Result<()> {
     let deployment = Deployment::new("changes");
     let test = async |_| {
-        tenants::create().id("acme").await?;
+        tenants::create().id(tenant_id("acme")).await?;
 
-        let changes = (0..12)
-            .map(|n| tenants::update("acme", move |data| data[format!("change_{n}")] = json!(n)));
+        let changes = (0..12).map(|n| {
+            tenants::update(tenant_id("acme"), move |data| {
+                data[format!("change_{n}")] = json!(n);
+            })
+        });
         for changed in together(changes).await {
             changed?;
         }
 
-        let acme = tenants::find_or_fail("acme").await?;
+        let acme = tenants::find_or_fail(tenant_id("acme")).await?;
         for n in 0..12 {
             assert_eq!(acme.get::<i64>(&format!("change_{n}")), Some(n), "{acme:?}");
         }
@@ -321,22 +326,23 @@ async fn creates_and_deletes_of_one_tenant_at_the_same_moment_have_one_winner()
 -> laravel::Result<()> {
     let deployment = Deployment::new("winner");
     let test = async |_| {
-        let created = together((0..6).map(|_| tenants::create().id("twin").into_future())).await;
+        let created =
+            together((0..6).map(|_| tenants::create().id(tenant_id("twin")).into_future())).await;
         let (won, lost): (Vec<_>, Vec<_>) = created.into_iter().partition(Result::is_ok);
         assert_eq!(won.len(), 1);
         for lost in lost {
             assert_stopped!(Error::TenantExists { .. }, [async { lost }]);
         }
-        assert_eq!(run("twin", notes).await?, 0);
+        assert_eq!(run(tenant_id("twin"), notes).await?, 0);
 
-        let deleted = together((0..6).map(|_| tenants::delete("twin"))).await;
+        let deleted = together((0..6).map(|_| tenants::delete(tenant_id("twin")))).await;
         let (won, lost): (Vec<_>, Vec<_>) = deleted.into_iter().partition(Result::is_ok);
         assert_eq!(won.len(), 1);
         for lost in lost {
             assert_stopped!(Error::UnknownTenant { .. }, [async { lost }]);
         }
-        assert_eq!(tenants::find("twin").await?, None);
-        assert!(!deployment.left("twin").await?);
+        assert_eq!(tenants::find(tenant_id("twin")).await?, None);
+        assert!(!deployment.left(&tenant_id("twin")).await?);
         Ok(())
     };
 
@@ -383,9 +389,9 @@ async fn a_create_uses_the_database_that_another_process_creates_first() -> lara
             }
         });
 
-        tenants::create().id("acme").await?;
+        tenants::create().id(tenant_id("acme")).await?;
         assert!(raced.load(Ordering::SeqCst), "the create made no database");
-        assert_eq!(run("acme", notes).await?, 0);
+        assert_eq!(run(tenant_id("acme"), notes).await?, 0);
         Ok(())
     };
 
@@ -408,9 +414,9 @@ async fn a_create_that_the_server_refuses_returns_the_servers_error() -> laravel
             Ok(())
         });
 
-        let refused = tenants::create().id("acme").await.unwrap_err();
+        let refused = tenants::create().id(tenant_id("acme")).await.unwrap_err();
         assert_eq!(refused.to_string(), "permission denied to create database");
-        assert_eq!(tenants::find("acme").await?, None);
+        assert_eq!(tenants::find(tenant_id("acme")).await?, None);
         Ok(())
     };
 
@@ -424,8 +430,8 @@ async fn an_add_domain_that_another_add_overtakes_says_that_the_domain_is_taken(
 -> laravel::Result<()> {
     let deployment = Deployment::new("overtaken_domain");
     let test = async |_| {
-        tenants::create().id("acme").await?;
-        tenants::create().id("globex").await?;
+        tenants::create().id(tenant_id("acme")).await?;
+        tenants::create().id(tenant_id("globex")).await?;
         let (held, checked) = (Notify::new(), Arc::new(Notify::new()));
         db::listen({
             let checked = Arc::clone(&checked);
@@ -448,7 +454,7 @@ async fn an_add_domain_that_another_add_overtakes_says_that_the_domain_is_taken(
         });
         let this = async {
             held.notified().await;
-            tenants::add_domain("acme", "shared.test").await
+            tenants::add_domain(tenant_id("acme"), "shared.test").await
         };
         let (other, added) = tokio::join!(other, this);
         other?;
@@ -467,7 +473,8 @@ async fn creates_of_other_tenants_at_the_same_moment_all_succeed() -> laravel::R
     let deployment = Deployment::new("crowd");
     let test = async |_| {
         let ids = ["acme", "globex", "hooli", "initech", "umbrella", "wonka"];
-        let created = together(ids.map(|id| tenants::create().id(id).into_future())).await;
+        let created =
+            together(ids.map(|id| tenants::create().id(tenant_id(id)).into_future())).await;
 
         for created in created {
             created?;
@@ -513,7 +520,7 @@ async fn a_create_that_another_create_overtakes_says_that_the_tenant_exists() ->
         });
         let this = async {
             held.notified().await;
-            tenants::create().id("twin").await
+            tenants::create().id(tenant_id("twin")).await
         };
         let (other, created) = tokio::join!(other, this);
         other?;
@@ -553,8 +560,8 @@ async fn sessions(deployment: &Deployment, id: &str) -> laravel::Result<Option<i
 async fn an_unused_connection_to_a_tenants_database_closes() -> laravel::Result<()> {
     let deployment = Deployment::new("idle");
     let test = async |_| {
-        tenants::create().id("acme").await?;
-        run("acme", notes).await?;
+        tenants::create().id(tenant_id("acme")).await?;
+        run(tenant_id("acme"), notes).await?;
         // A SQLite file has no sessions to count.
         let Some(open) = sessions(&deployment, "acme").await? else {
             return Ok(());
@@ -569,7 +576,7 @@ async fn an_unused_connection_to_a_tenants_database_closes() -> laravel::Result<
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         assert!(used.elapsed() >= Duration::from_secs(55), "it closed early");
-        assert_eq!(run("acme", notes).await?, 0);
+        assert_eq!(run(tenant_id("acme"), notes).await?, 0);
         Ok(())
     };
 
@@ -656,12 +663,12 @@ impl Faults {
 async fn each_outage(
     faults: &Faults,
     statements: usize,
-    check: impl AsyncFn(String, RangeInclusive<usize>) -> laravel::Result<()>,
+    check: impl AsyncFn(TenantId, RangeInclusive<usize>) -> laravel::Result<()>,
 ) -> Vec<String> {
     let mut broken = Vec::new();
     for at in 1..=statements {
         for (rest, outage) in outages(at).into_iter().enumerate() {
-            let id = format!("at{at}{}", ["", "on"][rest]);
+            let id = tenant_id(format!("at{at}{}", ["", "on"][rest]));
             if let Err(error) = check(id.clone(), outage).await {
                 broken.push(format!("{id}, stopped `{}`: {error}", faults.stopped()));
             }
@@ -697,10 +704,12 @@ async fn a_create_that_loses_the_database_keeps_no_part_of_a_tenant() -> laravel
     let deployment = Deployment::new("lost_create");
     let test = async |_| {
         let faults = Faults::install();
-        let (created, statements) = faults.during(NONE, tenants::create().id("whole")).await;
+        let (created, statements) = faults
+            .during(NONE, tenants::create().id(tenant_id("whole")))
+            .await;
         created?;
 
-        let check = async |id: String, outage| {
+        let check = async |id: TenantId, outage| {
             let (created, _) = faults.during(outage, tenants::create().id(&id)).await;
 
             if tenants::find(&id).await?.is_none() {
@@ -769,11 +778,13 @@ async fn a_delete_that_loses_the_database_leaves_no_data_for_a_new_tenant() -> l
     let deployment = Deployment::new("lost_delete");
     let test = async |_| {
         let faults = Faults::install();
-        tenants::create().id("whole").await?;
-        let (deleted, statements) = faults.during(NONE, tenants::delete("whole")).await;
+        tenants::create().id(tenant_id("whole")).await?;
+        let (deleted, statements) = faults
+            .during(NONE, tenants::delete(tenant_id("whole")))
+            .await;
         deleted?;
 
-        let check = async |id: String, outage| {
+        let check = async |id: TenantId, outage| {
             tenants::create().id(&id).await?;
             run(&id, || create!(Note { body: "old" })).await?;
 
@@ -806,13 +817,13 @@ async fn an_add_domain_that_loses_the_database_leaves_the_domain_free() -> larav
     let deployment = Deployment::new("lost_domain");
     let test = async |_| {
         let faults = Faults::install();
-        tenants::create().id("whole").await?;
+        tenants::create().id(tenant_id("whole")).await?;
         let (added, statements) = faults
-            .during(NONE, tenants::add_domain("whole", "whole.test"))
+            .during(NONE, tenants::add_domain(tenant_id("whole"), "whole.test"))
             .await;
         added?;
 
-        let check = async |id: String, outage| {
+        let check = async |id: TenantId, outage| {
             tenants::create().id(&id).await?;
             let domain = format!("{id}.test");
 
@@ -846,15 +857,15 @@ async fn a_migrate_that_loses_the_database_finishes_on_the_next_run() -> laravel
     let test = async |app: Application| {
         let faults = Faults::install();
         // A tenant that is in the `tenants` table, and whose database isn't built.
-        let unbuilt = async |id: &str| {
-            let tenant = values! { id: id, data: &json!({}) };
+        let unbuilt = async |id: &TenantId| {
+            let tenant = values! { id: id.as_str(), data: &json!({}) };
             central(|| db::table("tenants").insert(tenant)).await
         };
-        unbuilt("whole").await?;
-        let (migrated, statements) = faults.during(NONE, migrate("whole")).await;
+        unbuilt(&tenant_id("whole")).await?;
+        let (migrated, statements) = faults.during(NONE, migrate(tenant_id("whole"))).await;
         assert_eq!(migrated?, 1);
 
-        let check = async |id: String, outage| {
+        let check = async |id: TenantId, outage| {
             unbuilt(&id).await?;
 
             let command = format!("tenants:migrate {id}");
@@ -997,7 +1008,10 @@ async fn requests_for_many_tenants_at_the_same_moment_stay_in_their_own_database
                     let domain = format!("churn{}.example.com", gone.len());
                     let records = format!("http://{domain}/api/records");
                     let tenant = tenants::create().domain(domain).await?;
-                    app.post(&records).await.assert_ok().assert_see(&tenant.id);
+                    app.post(&records)
+                        .await
+                        .assert_ok()
+                        .assert_see(tenant.id.as_str());
                     tenants::delete(&tenant.id).await?;
                     app.get(&records).await.assert_not_found();
                     gone.push(tenant.id);
