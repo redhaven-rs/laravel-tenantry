@@ -39,6 +39,7 @@ laravel-rust = { version = "0.2", default-features = false, features = [
     "database-sqlite",
 ] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
 syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1", features = ["time"] }
 
