@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-tenantry"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "form_urlencoded",
  "laravel-rust",

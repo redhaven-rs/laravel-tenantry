@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  # Compares the public API with the version on crates.io. A break needs a new minor version in
+  # `Cargo.toml` while the crate is 0.x.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - run: cargo semver-checks --only-explicit-features --features database-sqlite
+
   tests:
     runs-on: ubuntu-latest
     services:
