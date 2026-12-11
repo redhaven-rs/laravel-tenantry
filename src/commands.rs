@@ -10,11 +10,15 @@ use laravel_database::db::seeders;
 use crate::registry;
 use crate::{Error, Tenant, TenantId};
 
-/// Run the pending tenant migrations on the tenants' databases.
 #[derive(clap::Parser)]
-#[command(name = "tenants:migrate")]
+#[command(
+    name = "tenants:migrate",
+    about = "Run the pending tenant migrations on the tenants' databases"
+)]
 pub(crate) struct Migrate {
-    /// The IDs of the tenants to migrate. Without an ID, the command migrates every tenant.
+    #[arg(
+        help = "The IDs of the tenants to migrate. Without an ID, the command migrates every tenant"
+    )]
     tenants: Vec<String>,
 }
 
@@ -42,9 +46,8 @@ impl Migrate {
     }
 }
 
-/// List the tenants and their domains.
 #[derive(clap::Parser)]
-#[command(name = "tenants:list")]
+#[command(name = "tenants:list", about = "List the tenants and their domains")]
 pub(crate) struct List;
 
 #[laravel::console::command]
@@ -69,11 +72,15 @@ impl List {
     }
 }
 
-/// Take tenants down for maintenance. Each request for them gets a 503.
 #[derive(clap::Parser)]
-#[command(name = "tenants:down")]
+#[command(
+    name = "tenants:down",
+    about = "Take tenants down for maintenance. Each request for them gets a 503"
+)]
 pub(crate) struct Down {
-    /// The IDs of the tenants to take down. Without an ID, the command takes every tenant down.
+    #[arg(
+        help = "The IDs of the tenants to take down. Without an ID, the command takes every tenant down"
+    )]
     tenants: Vec<String>,
 }
 
@@ -88,11 +95,12 @@ impl Down {
     }
 }
 
-/// Bring tenants back from maintenance.
 #[derive(clap::Parser)]
-#[command(name = "tenants:up")]
+#[command(name = "tenants:up", about = "Bring tenants back from maintenance")]
 pub(crate) struct Up {
-    /// The IDs of the tenants to bring back. Without an ID, the command brings every tenant back.
+    #[arg(
+        help = "The IDs of the tenants to bring back. Without an ID, the command brings every tenant back"
+    )]
     tenants: Vec<String>,
 }
 
@@ -107,18 +115,20 @@ impl Up {
     }
 }
 
-/// Run a seeder as each tenant.
 #[derive(clap::Parser)]
-#[command(name = "tenants:seed")]
+#[command(name = "tenants:seed", about = "Run a seeder as each tenant")]
 pub(crate) struct Seed {
-    /// The seeder to run. Without a name, the command runs the default seeder.
+    #[arg(help = "The seeder to run. Without a name, the command runs the default seeder")]
     seeder: Option<String>,
-    /// The IDs of the tenants to seed, with commas between them. Without an ID, the command seeds
-    /// every tenant.
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help = "The IDs of the tenants to seed, with commas between them. Without an ID, the \
+                command seeds every tenant"
+    )]
     tenants: Vec<String>,
-    /// Run without asking for confirmation in production.
-    #[arg(long)]
+    #[arg(long, help = "Run without asking for confirmation in production")]
     force: bool,
 }
 
@@ -146,7 +156,6 @@ impl Seed {
     }
 }
 
-/// The tenants with the IDs `ids`, or every tenant when `ids` is empty.
 async fn chosen(ids: &[String]) -> laravel::Result<Vec<Tenant>> {
     if ids.is_empty() {
         return registry::all().await;
@@ -159,8 +168,6 @@ async fn chosen(ids: &[String]) -> laravel::Result<Vec<Tenant>> {
     Ok(tenants)
 }
 
-/// What a command did for each tenant. A tenant for which the command fails doesn't stop the
-/// tenants after it.
 #[derive(Default)]
 struct Outcome {
     failed: Vec<String>,

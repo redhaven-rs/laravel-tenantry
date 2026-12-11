@@ -8,7 +8,6 @@ pub use laravel_tenantry_guard::{Guard, TenantTable};
 use crate::Error;
 use crate::tenant::Scope;
 
-/// Checks `query`, unless central work sends it.
 pub(crate) fn check(guard: &Guard, query: &QueryInfo) -> laravel::Result<()> {
     let scope = Scope::current();
     if matches!(scope, Some(Scope::Central)) {

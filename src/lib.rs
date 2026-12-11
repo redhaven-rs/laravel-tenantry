@@ -88,20 +88,15 @@ laravel::db::migrations!(fn registry_migrations = "database/migrations");
 #[derive(Default)]
 pub struct TenantryServiceProvider {
     tenancy: Tenancy,
-    /// A connection that the application set before the tenant database.
-    connection: Option<database::Resolver>,
-    /// A resolver reads the host of the request, so any host can be a tenant's.
+    connection_before_tenant_database: Option<database::Resolver>,
     any_host: bool,
 }
 
-/// How the application keeps its tenants apart. It's a configuration section, so that [`run`] can
-/// read it from any code of the application.
 #[derive(Clone, Default)]
 struct Tenancy {
     tables: Vec<TenantTable>,
     database: Option<Database>,
     resolvers: Vec<Arc<dyn Stored>>,
-    /// `CENTRAL_DOMAINS`.
     central_domains: Option<Vec<host::Host>>,
 }
 
@@ -185,7 +180,7 @@ impl TenantryServiceProvider {
     pub fn tenant_database(mut self, migrations: Migrations) -> Self {
         self.tenancy.database = Some(Database {
             migrations,
-            connection: self.connection.take(),
+            connection: self.connection_before_tenant_database.take(),
             prefix: "tenant_".to_owned(),
             max_connections: None,
         });
@@ -214,7 +209,7 @@ impl TenantryServiceProvider {
         let connection: database::Resolver = Arc::new(connection);
         match &mut self.tenancy.database {
             Some(database) => database.connection = Some(connection),
-            None => self.connection = Some(connection),
+            None => self.connection_before_tenant_database = Some(connection),
         }
         self
     }
@@ -276,10 +271,6 @@ impl ServiceProvider for TenantryServiceProvider {
     }
 }
 
-/// Keeps the queue's jobs, its failed jobs, its batches, and the workflow runs in the
-/// application's own database. Without a connection of their own, they follow the default
-/// connection into the database of each tenant, and a worker, which has no tenant, never sees
-/// them. A connection that the application chose stays.
 fn keep_central(config: &mut Config) {
     use laravel::config::queue::{ConnectionConfig as Queue, FailedJobs};
     use laravel::config::workflow::StoreConfig as Store;

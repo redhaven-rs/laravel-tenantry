@@ -6,7 +6,6 @@ use std::str::FromStr;
 
 use crate::Tenancy;
 
-/// The domains that serve the application itself: `CENTRAL_DOMAINS`, or the host of `APP_URL`.
 pub(crate) fn central_domains() -> Vec<Host> {
     let config = laravel::config();
     let tenancy = config.get::<Tenancy>();
@@ -19,29 +18,20 @@ pub(crate) fn central_domains() -> Vec<Host> {
     }
 }
 
-/// A host as the `domains` table and the central domains hold it: in lower case, and without a
-/// dot at its end. So `Acme.Example.com.` is `acme.example.com`. Two hosts compare only in this
-/// form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Host(String);
 
 impl Host {
-    /// The host of a request, or a domain to look up. A request's host can end in more than one
-    /// dot, so each of them goes.
     pub(crate) fn of_request(host: &str) -> Self {
         Self(host.trim_end_matches('.').to_ascii_lowercase())
     }
 
-    /// `domain` as its writer means it: without the one dot that can end a full name. A second
-    /// dot stays, so [`is_a_name`](Self::is_a_name) refuses it.
     pub(crate) fn written(domain: &str) -> Self {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
 
         Self(domain.to_ascii_lowercase())
     }
 
-    /// Whether the host is a name: labels of 1 to 63 letters, digits, `-`, or `_`, with a `.`
-    /// between them, and 253 characters at most.
     pub(crate) fn is_a_name(&self) -> bool {
         let in_a_label = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
         let names_a_label =
@@ -54,8 +44,6 @@ impl Host {
         &self.0
     }
 
-    /// The first label of the host, when the host is one level below `central`. So `acme` of
-    /// `acme.example.com` below `example.com`.
     pub(crate) fn label_below(&self, central: &Self) -> Option<Self> {
         let label = self.0.strip_suffix(&central.0)?.strip_suffix('.')?;
 
@@ -69,8 +57,6 @@ impl From<Host> for String {
     }
 }
 
-/// The central domains that `CENTRAL_DOMAINS` names, with commas between them. An entry can have
-/// a port, as the host of `APP_URL` can.
 pub(crate) struct CentralDomains(pub(crate) Vec<Host>);
 
 impl FromStr for CentralDomains {
@@ -115,7 +101,6 @@ impl FromStr for CentralDomains {
     }
 }
 
-/// The host of `url`, without its port.
 pub(crate) fn host_of(url: &str) -> Option<&str> {
     let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
     let host = authority
@@ -137,12 +122,10 @@ mod tests {
 
     use super::{CentralDomains, Host, host_of};
 
-    /// A label of a name, in either case.
     fn label() -> impl Strategy<Value = String> {
         "[a-zA-Z0-9_-]{1,63}"
     }
 
-    /// A name, in either case.
     fn name() -> impl Strategy<Value = String> {
         prop::collection::vec(label(), 1..5)
             .prop_map(|labels| labels.join("."))
@@ -151,12 +134,10 @@ mod tests {
             })
     }
 
-    /// Text that is close to a host: labels, dots, cases, and a few other characters.
     fn text() -> impl Strategy<Value = String> {
         "[a-zA-Z0-9._: /@\\[\\]é-]{0,40}"
     }
 
-    /// The rules of a name, written out once more.
     fn names_a_host(host: &str) -> bool {
         let label = |label: &str| {
             (1..=63).contains(&label.chars().count())
