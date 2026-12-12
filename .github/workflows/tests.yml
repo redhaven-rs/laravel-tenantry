@@ -6,8 +6,7 @@ on:
   pull_request:
 
 jobs:
-  # Compares the public API with the version on crates.io. A break needs a new minor version in
-  # `Cargo.toml` while the crate is 0.x.
+  # Compares the public API of each crate with its version on crates.io.
   semver:
     runs-on: ubuntu-latest
     steps:
@@ -17,7 +16,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
-      - run: cargo semver-checks --only-explicit-features --features database-sqlite
+      - run: scripts/semver
 
   tests:
     runs-on: ubuntu-latest
