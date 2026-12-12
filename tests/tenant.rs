@@ -131,7 +131,20 @@ async fn a_query_built_outside_the_tenant_is_stopped(_app: Application) -> larav
 
     // The argument runs before `run` does, so `scope` sees no tenant.
     let outside = Project::query().filter(scope(Project::tenant_id));
-    assert_stopped!(Error::Unscoped { .. }, [run(1, || outside.get())]);
+    let error = run(1, || outside.get()).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref(), Some(Error::Unscoped { .. })),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("a query built before `run` has none"),
+        "{message}"
+    );
+    assert!(
+        message.contains("build the query in the closure of `laravel_tenantry::run`"),
+        "{message}"
+    );
     Ok(())
 }
 

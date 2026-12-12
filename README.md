@@ -175,7 +175,7 @@ With a tenant database, `create` also creates the database and migrates it. `del
 - No other work sees the tenant before its tables exist. A request, a `delete`, or a `migrate` for it gets "the tenant doesn't exist" until then. Only `run` with the same ID, in the same process, reaches the database during the build.
 - The work that builds the tenant runs as the tenant. So a `TenantEntered` listener reads it with `laravel_tenantry::tenant()`, and can call `migrate` for it. The `tenants` table doesn't have it yet: `tenants::find` returns nothing, `tenants::add_domain` gets "the tenant doesn't exist", and a central row can't refer to it. Do that work in a `TenantCreated` listener.
 - One `create` runs at a time in a process, and the others wait. So a second `create` of the same ID gets "the tenant already exists".
-- On PostgreSQL, MySQL, and MariaDB, a lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. SQLite has no such lock, so there the second process can get a database error.
+- A lock for the tenant's database lets one process migrate it at a time. So when two processes create the same ID at the same moment, the second one waits, runs no migration, and gets "the tenant already exists". Two `tenants:migrate` commands are safe for the same reason. A SQLite database in memory has no such lock, because one process owns it.
 - On PostgreSQL, 0.1 took its lock inside the tenant's database, and 0.2 takes it on the server's `postgres` database. So during a rolling deploy from 0.1, 0.2 takes the lock of 0.1 too, and a process of each version never migrates one tenant at the same moment. 0.3 stops taking the lock of 0.1. So deploy 0.2 to each process before 0.3. A `delete` during the deploy can still leave a database: a `migrate` of 0.1 that read the tenant before the `delete` builds the database again. So delete a tenant after the deploy.
 
 `create` dispatches `TenantCreated`, and `delete` dispatches `TenantDeleted`. `update`, `add_domain`, and `remove_domain` dispatch `TenantUpdated`. `update` gives your closure the tenant's `data` in a transaction that locks the row, so two changes at the same time both stay. Write a listener to give a new tenant its first user or its default data:
@@ -312,6 +312,10 @@ run(&tenant.id, || Project::ours().get()).await?;
 let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
 ```
+
+A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
+
+A query built in one tenant and run in another reads the rows of the first tenant. The guard can't see it. See the framework limits.
 
 ### Relationships
 
@@ -570,7 +574,7 @@ Point a database assertion at the tenant's connection, which is `tenant_` and th
 app.assert_database_count("notes", 1).connection("tenant_acme").await;
 ```
 
-With one database, the framework's assertions read a tenant table without a tenant, so run them in `central`:
+With one database, run a database assertion on a tenant table in `central`. The framework's assertions read the whole table, with no `tenant_id` condition. So the guard stops them outside `central`, and in `run` too. In `central`, the count spans tenants:
 
 ```rust
 central(|| app.assert_database_count("projects", 1)).await;
@@ -627,7 +631,7 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | Migrations that roll back. | No `tenants:rollback`. |
 | A way for a package to run another command in-process. | No `tenants:run`. Use `tenants:migrate` and `tenants:seed`. |
 | Background work that a shutdown still admits after it starts, and pools that stay open for it. `laravel::task::background` admits none then. | When a request ends early during a shutdown, or the shutdown cuts it off, its `TenantLeft` listeners can fail, or not finish. |
-| A migrator that locks across processes. | Tenantry takes a lock of its own for the tenant's database: an advisory lock on PostgreSQL, and `GET_LOCK` on MySQL and MariaDB. On SQLite, let one process at a time create or migrate a tenant. |
+| A migrator that locks across processes. | Tenantry takes a lock of its own for the tenant's database: an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB, and a lock on the file `<database>-tenantry` beside a SQLite file. |
 | A `refresh_database` that works with MariaDB's `innodb_snapshot_isolation`, which is on from MariaDB 11.6.2. MariaDB stops the delete in the framework's `refreshed_database` table with error 1020. | Some tests fail when the application boots. Turn the setting off on the test server: `SET GLOBAL innodb_snapshot_isolation = OFF`. |
 | The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
