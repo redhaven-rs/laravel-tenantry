@@ -724,11 +724,14 @@ fn functions() -> BTreeMap<String, Vec<String>> {
 /// The functions of a file, outside its tests, as `function` or `Type::method`. Each has the
 /// calls that it awaits, in the order of the code: `prepare` for `prepare(tenant).await`,
 /// `dispatch` for `event.dispatch().await`, and `central(free)` for `central(|| free(tenant))`.
+/// A local variable is the call that it holds: `destroy` for `let gone = destroy(..); gone.await`.
 #[derive(Default)]
 struct Functions {
     found: BTreeMap<String, Vec<String>>,
     /// The function that the visit is in, innermost last.
     within: Vec<String>,
+    /// For each function of `within`, the call that each of its local variables holds.
+    locals: Vec<BTreeMap<String, String>>,
     /// The type of the `impl` that the visit is in.
     of_type: Option<String>,
 }
@@ -737,11 +740,18 @@ impl Functions {
     fn enter(&mut self, name: String) {
         self.found.entry(name.clone()).or_default();
         self.within.push(name);
+        self.locals.push(BTreeMap::new());
+    }
+
+    fn leave(&mut self) {
+        self.within.pop();
+        self.locals.pop();
     }
 }
 
-/// The name of the call that `expr` awaits.
-fn awaited(expr: &syn::Expr) -> String {
+/// The name of the call that `expr` awaits. `locals` holds the call of each local variable.
+fn awaited(expr: &syn::Expr, locals: &BTreeMap<String, String>) -> String {
+    let awaited = |expr: &syn::Expr| awaited(expr, locals);
     let last = |path: &syn::Path| {
         path.segments
             .last()
@@ -767,7 +777,13 @@ fn awaited(expr: &syn::Expr) -> String {
             }
         }
         syn::Expr::MethodCall(call) => call.method.to_string(),
-        syn::Expr::Path(path) => last(&path.path),
+        syn::Expr::Path(path) => {
+            let name = last(&path.path);
+            match path.path.get_ident().and_then(|_| locals.get(&name)) {
+                Some(call) => call.clone(),
+                None => name,
+            }
+        }
         syn::Expr::Field(field) => match &field.member {
             syn::Member::Named(name) => name.to_string(),
             syn::Member::Unnamed(index) => index.index.to_string(),
@@ -875,7 +891,7 @@ impl Visit<'_> for Functions {
     fn visit_item_fn(&mut self, item: &syn::ItemFn) {
         self.enter(item.sig.ident.to_string());
         visit::visit_item_fn(self, item);
-        self.within.pop();
+        self.leave();
     }
 
     fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
@@ -887,13 +903,25 @@ impl Visit<'_> for Functions {
         };
         self.enter(name);
         visit::visit_impl_item_fn(self, item);
-        self.within.pop();
+        self.leave();
+    }
+
+    fn visit_local(&mut self, local: &syn::Local) {
+        visit::visit_local(self, local);
+        if let (syn::Pat::Ident(variable), Some(init), Some(locals)) =
+            (&local.pat, &local.init, self.locals.last())
+        {
+            let call = awaited(&init.expr, locals);
+            if let Some(locals) = self.locals.last_mut() {
+                locals.insert(variable.ident.to_string(), call);
+            }
+        }
     }
 
     fn visit_expr_await(&mut self, expr: &syn::ExprAwait) {
-        if let Some(function) = self.within.last() {
-            let awaits = self.found.entry(function.clone()).or_default();
-            awaits.push(awaited(&expr.base));
+        if let (Some(function), Some(locals)) = (self.within.last(), self.locals.last()) {
+            let call = awaited(&expr.base, locals);
+            self.found.entry(function.clone()).or_default().push(call);
         }
         visit::visit_expr_await(self, expr);
     }
