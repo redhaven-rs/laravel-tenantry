@@ -182,40 +182,55 @@ fn private_items_have_no_docs() {
 
 #[test]
 fn the_lifecycle_model_names_functions_that_src_has() {
-    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lifecycle.rs");
-    let model = fs::read_to_string(model).expect("tests/lifecycle.rs is readable");
-    let mut functions = BTreeSet::new();
-    for (module, text) in files() {
-        let mut found = Functions::default();
-        found.visit_file(&syn::parse_file(&text).expect("a file of src/ parses"));
-        functions.extend(found.0.into_iter().map(|name| format!("{module}::{name}")));
-    }
+    let functions = functions();
+    let missing: Vec<_> = Model::read()
+        .named
+        .into_iter()
+        .filter(|name| !functions.contains_key(name))
+        .collect();
 
-    // Each `module::function` in a doc of the model, for a module of src/.
-    let named: BTreeSet<&str> = model
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|path| {
-            path.split_once("::").is_some_and(|(module, name)| {
-                LAYERS.contains(&module) && name.chars().all(|c| c == '_' || c.is_alphanumeric())
-            })
-        })
-        .collect();
-    assert!(
-        !named.is_empty(),
-        "tests/lifecycle.rs names no function of src/"
-    );
-    let missing: Vec<_> = named
-        .difference(&functions.iter().map(String::as_str).collect())
-        .copied()
-        .collect();
     assert!(
         missing.is_empty(),
         "\ntests/lifecycle.rs models {}, which src/ no longer has. Change the steps of the model \
          to match the code, then name the functions that they model now.\n",
         missing.join(", "),
     );
+}
+
+#[test]
+fn the_lifecycle_model_has_the_awaits_of_src() {
+    let functions = functions();
+    let model = Model::read();
+    let mut broken = Vec::new();
+    for name in &model.named {
+        let Some(code) = functions.get(name) else {
+            continue;
+        };
+        match model.awaits.get(name) {
+            None => broken.push(format!(
+                "tests/lifecycle.rs models `{name}`, and `AWAITS` doesn't have it. Check that the \
+                 steps of the model match its `.await`s, then add it: (\"{name}\", &{code:?})."
+            )),
+            Some(modeled) if modeled != code => broken.push(format!(
+                "`{name}` awaits {code:?} in src/. The model in tests/lifecycle.rs is of {modeled:?}. \
+                 Another task can run at each `.await`, so the model has a step for each. Change \
+                 the steps of the model to match the code, then set its entry in `AWAITS`."
+            )),
+            Some(_) => {}
+        }
+    }
+    for name in model
+        .awaits
+        .keys()
+        .filter(|name| !model.named.contains(*name))
+    {
+        broken.push(format!(
+            "`AWAITS` in tests/lifecycle.rs has `{name}`, and no doc of the model names it. Name \
+             it in the doc of the step that models it, or remove it from `AWAITS`."
+        ));
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
 #[test]
@@ -599,9 +614,173 @@ impl<'ast> Visit<'ast> for Paths {
     }
 }
 
-/// The names of the functions in a file, methods too.
+/// What tests/lifecycle.rs says of src/.
+struct Model {
+    /// Each `module::function` or `module::Type::method` of src/ in a doc of the model.
+    named: BTreeSet<String>,
+    /// Its `AWAITS`: each function, with the calls that it awaits, as `Functions` finds them.
+    awaits: BTreeMap<String, Vec<String>>,
+}
+
+impl Model {
+    fn read() -> Self {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lifecycle.rs");
+        let text = fs::read_to_string(path).expect("tests/lifecycle.rs is readable");
+        let named: BTreeSet<String> = text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|path| {
+                let mut segments = path.split("::");
+                let module = segments.next().unwrap_or_default();
+                let rest: Vec<_> = segments.collect();
+                LAYERS.contains(&module)
+                    && (1..=2).contains(&rest.len())
+                    && rest.iter().all(|segment| {
+                        !segment.is_empty()
+                            && segment.chars().all(|c| c == '_' || c.is_alphanumeric())
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            !named.is_empty(),
+            "tests/lifecycle.rs names no function of src/"
+        );
+
+        let file = syn::parse_file(&text).expect("tests/lifecycle.rs parses");
+        let awaits = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Const(item) if item.ident == "AWAITS" => Some(&*item.expr),
+                _ => None,
+            })
+            .expect("tests/lifecycle.rs has `const AWAITS`");
+        let strings = |expr: &syn::Expr| -> Vec<String> {
+            let syn::Expr::Reference(reference) = expr else {
+                panic!("an entry of `AWAITS` is `&[...]`");
+            };
+            let syn::Expr::Array(array) = &*reference.expr else {
+                panic!("an entry of `AWAITS` is `&[...]`");
+            };
+            array
+                .elems
+                .iter()
+                .map(|element| match element {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(text),
+                        ..
+                    }) => text.value(),
+                    _ => panic!("`AWAITS` holds strings"),
+                })
+                .collect()
+        };
+        let syn::Expr::Reference(reference) = awaits else {
+            panic!("`AWAITS` is `&[...]`");
+        };
+        let syn::Expr::Array(entries) = &*reference.expr else {
+            panic!("`AWAITS` is `&[...]`");
+        };
+        let awaits = entries
+            .elems
+            .iter()
+            .map(|entry| match entry {
+                syn::Expr::Tuple(tuple) if tuple.elems.len() == 2 => {
+                    let name = match &tuple.elems[0] {
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(name),
+                            ..
+                        }) => name.value(),
+                        _ => panic!("an entry of `AWAITS` starts with a function's name"),
+                    };
+                    (name, strings(&tuple.elems[1]))
+                }
+                _ => panic!("an entry of `AWAITS` is `(name, &[awaits])`"),
+            })
+            .collect();
+
+        Self { named, awaits }
+    }
+}
+
+/// Each function of src/, as `module::function` or `module::Type::method`, with the calls that it
+/// awaits. A method is there as `module::method` too.
+fn functions() -> BTreeMap<String, Vec<String>> {
+    let mut functions = BTreeMap::new();
+    for (module, text) in files() {
+        let mut found = Functions::default();
+        found.visit_file(&syn::parse_file(&text).expect("a file of src/ parses"));
+        functions.extend(
+            found
+                .found
+                .into_iter()
+                .map(|(name, awaits)| (format!("{module}::{name}"), awaits)),
+        );
+    }
+    functions
+}
+
+/// The functions of a file, outside its tests, as `function` or `Type::method`. Each has the
+/// calls that it awaits, in the order of the code: `prepare` for `prepare(tenant).await`,
+/// `dispatch` for `event.dispatch().await`, and `central(free)` for `central(|| free(tenant))`.
 #[derive(Default)]
-struct Functions(Vec<String>);
+struct Functions {
+    found: BTreeMap<String, Vec<String>>,
+    /// The function that the visit is in, innermost last.
+    within: Vec<String>,
+    /// The type of the `impl` that the visit is in.
+    of_type: Option<String>,
+}
+
+impl Functions {
+    fn enter(&mut self, name: String) {
+        self.found.entry(name.clone()).or_default();
+        self.within.push(name);
+    }
+}
+
+/// The name of the call that `expr` awaits.
+fn awaited(expr: &syn::Expr) -> String {
+    let last = |path: &syn::Path| {
+        path.segments
+            .last()
+            .map_or_default(|segment| segment.ident.to_string())
+    };
+    match expr {
+        syn::Expr::Call(call) => {
+            let callee = match &*call.func {
+                syn::Expr::Path(path) => path.path.clone(),
+                other => return awaited(other),
+            };
+            let is_a_pin = callee.segments.len() == 2 && last(&callee) == "pin";
+            if let (true, Some(pinned)) = (is_a_pin, call.args.first()) {
+                return awaited(pinned);
+            }
+            let closure = call.args.iter().find_map(|argument| match argument {
+                syn::Expr::Closure(closure) => Some(awaited(&closure.body)),
+                _ => None,
+            });
+            match closure {
+                Some(inner) => format!("{}({inner})", last(&callee)),
+                None => last(&callee),
+            }
+        }
+        syn::Expr::MethodCall(call) => call.method.to_string(),
+        syn::Expr::Path(path) => last(&path.path),
+        syn::Expr::Field(field) => match &field.member {
+            syn::Member::Named(name) => name.to_string(),
+            syn::Member::Unnamed(index) => index.index.to_string(),
+        },
+        syn::Expr::Paren(inner) => awaited(&inner.expr),
+        syn::Expr::Async(_) => "async".to_owned(),
+        syn::Expr::Block(block) => match block.block.stmts.last() {
+            Some(syn::Stmt::Expr(last, None)) => awaited(last),
+            _ => "_".to_owned(),
+        },
+        _ => "_".to_owned(),
+    }
+}
 
 /// The line of each doc comment on an item that isn't `pub`. A variant, and an item of a trait or
 /// of a trait's impl, is as public as its enum or its trait.
@@ -677,13 +856,45 @@ impl Visit<'_> for PrivateDocs {
 }
 
 impl Visit<'_> for Functions {
+    fn visit_item_mod(&mut self, item: &syn::ItemMod) {
+        if item.ident != "tests" {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        let of_type = match &*item.self_ty {
+            syn::Type::Path(path) => path.path.segments.last().map(|last| last.ident.to_string()),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.of_type, of_type);
+        visit::visit_item_impl(self, item);
+        self.of_type = outer;
+    }
+
     fn visit_item_fn(&mut self, item: &syn::ItemFn) {
-        self.0.push(item.sig.ident.to_string());
+        self.enter(item.sig.ident.to_string());
         visit::visit_item_fn(self, item);
+        self.within.pop();
     }
 
     fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
-        self.0.push(item.sig.ident.to_string());
+        let name = item.sig.ident.to_string();
+        self.found.entry(name.clone()).or_default();
+        let name = match &self.of_type {
+            Some(of_type) => format!("{of_type}::{name}"),
+            None => name,
+        };
+        self.enter(name);
         visit::visit_impl_item_fn(self, item);
+        self.within.pop();
+    }
+
+    fn visit_expr_await(&mut self, expr: &syn::ExprAwait) {
+        if let Some(function) = self.within.last() {
+            let awaits = self.found.entry(function.clone()).or_default();
+            awaits.push(awaited(&expr.base));
+        }
+        visit::visit_expr_await(self, expr);
     }
 }

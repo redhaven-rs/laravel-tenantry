@@ -1,17 +1,126 @@
 //! A model of a tenant's life cycle in two processes: its create, work as the tenant, its
-//! migrations, and its delete. Stateright checks the properties in each order of their steps.
+//! migrations, maintenance, and its delete. Stateright checks the properties in each order of
+//! their steps, and with a crash of a process at any step.
 //!
 //! A step is the code of one task between two `.await`s, so a step runs whole. The doc of each
-//! step names the functions that it models, and `tests/architecture.rs` checks that they exist.
+//! step names the functions that it models. `tests/architecture.rs` checks that they exist, and
+//! that `AWAITS` has the `.await`s that they have in src/.
+//!
+//! A `fault!` scenario breaks one property: a fault that the code still has. It fails when the
+//! model no longer breaks it.
 //! A tenant has an ID that the application chose, because two creates of a new UUID never meet.
 //! The model is of production: in the `testing` environment, `database::destroy` drops nothing.
 //!
 //! Most scenarios have one tenant. A second tenant is there for a listener of `TenantEntered`
 //! that migrates it, while its own migrate in the other process waits for the first tenant.
 
-use stateright::{Checker, Model, Property};
+use std::collections::BTreeSet;
+
+use stateright::{Checker, Expectation, Model, Property};
 
 const PROCESSES: usize = 2;
+
+/// The calls that each function of the model awaits, in the order of its code. Another task can
+/// run at each `.await`, so the steps of the model follow them. `tests/architecture.rs` reads the
+/// same list from src/, and fails when the code changes. Then change the model first, and this
+/// list after it.
+#[expect(dead_code, reason = "tests/architecture.rs reads it")]
+const AWAITS: &[(&str, &[&str])] = &[
+    (
+        "database::create",
+        &[
+            "async",
+            "statement",
+            "select_as",
+            "exists",
+            "statement",
+            "exists",
+            "close",
+        ],
+    ),
+    (
+        "database::destroy",
+        &[
+            "then",
+            "register",
+            "drop_database",
+            "then",
+            "in_one_process",
+        ],
+    ),
+    (
+        "database::in_one_process",
+        &[
+            "lock_file",
+            "work",
+            "async",
+            "begin",
+            "statement",
+            "scalar",
+            "work",
+            "close",
+        ],
+    ),
+    ("database::one_at_a_time", &["work", "lock", "scope"]),
+    (
+        "database::prepare",
+        &[
+            "register",
+            "check",
+            "create",
+            "migrate",
+            "one_at_a_time",
+            "close",
+        ],
+    ),
+    ("database::register", &["copy"]),
+    (
+        "registry::Create::run",
+        &["one_at_a_time", "write", "dispatch"],
+    ),
+    (
+        "registry::build",
+        &["central(free)", "prepared", "write", "dropped"],
+    ),
+    ("registry::create", &[]),
+    (
+        "registry::delete",
+        &[
+            "known",
+            "down",
+            "delete_files",
+            "central(remove)",
+            "destroy",
+            "dispatch",
+        ],
+    ),
+    ("registry::down", &["set_down"]),
+    ("registry::free", &["exists", "value"]),
+    ("registry::known", &["find"]),
+    ("registry::migrate", &["known", "prepare"]),
+    ("registry::prepare", &["known", "prepare"]),
+    ("registry::remove", &["transaction(Ok)", "delete", "delete"]),
+    ("registry::run", &["run_as"]),
+    (
+        "registry::run_as",
+        &["known", "register", "registered", "within"],
+    ),
+    ("registry::set_down", &["known", "central(update)"]),
+    ("registry::up", &["set_down"]),
+    (
+        "registry::write",
+        &[
+            "central(transaction(Ok))",
+            "insert",
+            "insert",
+            "central(free)",
+        ],
+    ),
+    (
+        "tenant::within",
+        &["enter", "enter(async)", "announce", "work", "announce"],
+    ),
+];
 
 /// The servers whose databases a tenant can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +142,7 @@ enum Database {
 /// The work that a task does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Op {
-    /// `registry::create` with an ID.
+    /// `registry::create` with an ID: `registry::Create::run`, then `registry::build`.
     Create,
     /// Work as the tenant, such as a job: `registry::run`.
     Run,
@@ -41,6 +150,10 @@ enum Op {
     Migrate,
     /// `registry::delete`.
     Delete,
+    /// `registry::down`, which `tenants:down` also runs.
+    Down,
+    /// `registry::up`, which `tenants:up` also runs.
+    Up,
 }
 
 /// The step that a task takes next.
@@ -82,6 +195,9 @@ enum Step {
     Drop,
     /// `registry::remove`: removes the row.
     Remove,
+    /// `registry::set_down`: after `registry::known`, writes `down` to the row. A row that a
+    /// delete removed takes no write.
+    SetDown,
     Done {
         ok: bool,
     },
@@ -128,6 +244,8 @@ struct State {
     /// For each process, the task that holds its lock.
     process_lock: [Option<usize>; PROCESSES],
     tasks: Vec<Task>,
+    /// A process crashed. The model has one crash at most, which keeps it small.
+    crashed: bool,
 }
 
 impl State {
@@ -162,6 +280,29 @@ impl State {
         self.tasks[index].step = Step::Done { ok };
     }
 
+    /// Process `process` stops. Its tasks end without their next steps. The server ends its
+    /// sessions, so its locks go, and the process that starts again has no connection.
+    fn crash(&mut self, process: usize) {
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            if task.process != process {
+                continue;
+            }
+            if !task.is_finished() {
+                task.step = Step::Done { ok: false };
+            }
+            for tenant in &mut self.tenants {
+                if tenant.database_lock == Some(index) {
+                    tenant.database_lock = None;
+                }
+            }
+        }
+        for tenant in &mut self.tenants {
+            tenant.registered[process] = false;
+        }
+        self.process_lock[process] = None;
+        self.crashed = true;
+    }
+
     /// Whether a task of `op` finished without an error.
     fn succeeded(&self, op: Op) -> bool {
         let succeeded = |task: &Task| task.op == op && task.step == Step::Done { ok: true };
@@ -184,13 +325,17 @@ impl Task {
     }
 }
 
-/// A step of one task.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Action {
-    task: usize,
-    process: usize,
-    op: Op,
-    step: Step,
+enum Action {
+    /// A step of one task.
+    Step {
+        task: usize,
+        process: usize,
+        op: Op,
+        step: Step,
+    },
+    /// A process stops, such as when its server restarts, between two steps of its tasks.
+    Crash { process: usize },
 }
 
 /// A task to start: its process, its work, its tenant, and the tenant that a listener of its
@@ -270,7 +415,7 @@ impl Model for Lifecycle {
                 match work.op {
                     Op::Create => Step::Lock,
                     Op::Run => Step::Start,
-                    Op::Migrate | Op::Delete => Step::Known,
+                    Op::Migrate | Op::Delete | Op::Down | Op::Up => Step::Known,
                 },
             ));
             if let Some(tenant) = work.listener_migrates {
@@ -311,6 +456,7 @@ impl Model for Lifecycle {
                     .collect(),
                 process_lock: [None; PROCESSES],
                 tasks: tasks.clone(),
+                crashed: false,
             })
             .collect()
     }
@@ -318,7 +464,7 @@ impl Model for Lifecycle {
     fn actions(&self, state: &State, actions: &mut Vec<Action>) {
         for (index, task) in state.tasks.iter().enumerate() {
             if state.can_step(task) {
-                actions.push(Action {
+                actions.push(Action::Step {
                     task: index,
                     process: task.process,
                     op: task.op,
@@ -326,17 +472,31 @@ impl Model for Lifecycle {
                 });
             }
         }
+        if !state.crashed {
+            for process in 0..PROCESSES {
+                let works = |task: &Task| task.process == process && !task.is_finished();
+                if state.tasks.iter().any(works) {
+                    actions.push(Action::Crash { process });
+                }
+            }
+        }
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm for each step")]
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
         let mut state = last.clone();
-        let Action {
-            task: index,
-            process,
-            op,
-            step,
-        } = action;
+        let (index, process, op, step) = match action {
+            Action::Step {
+                task,
+                process,
+                op,
+                step,
+            } => (task, process, op, step),
+            Action::Crash { process } => {
+                state.crash(process);
+                return Some(state);
+            }
+        };
         let task = state.tasks[index].clone();
         let tenant = &mut state.tenants[task.tenant];
         let mut next = step;
@@ -360,9 +520,10 @@ impl Model for Lifecycle {
                 next = match op {
                     Op::Delete => Step::Down,
                     Op::Migrate => Step::Lock,
+                    Op::Down | Op::Up => Step::SetDown,
                     _ => Step::Work,
                 };
-                if op != Op::Delete {
+                if matches!(op, Op::Migrate | Op::Run | Op::Create) {
                     tenant.registered[process] |= tenant.row;
                 }
             }
@@ -448,6 +609,12 @@ impl Model for Lifecycle {
                 tenant.deleted |= ok;
                 state.finish(index, ok);
             }
+            Step::SetDown => {
+                if tenant.row {
+                    tenant.down = op == Op::Down;
+                }
+                state.finish(index, true);
+            }
             Step::Idle | Step::Done { .. } => return None,
         }
         if !matches!(state.tasks[index].step, Step::Done { .. }) {
@@ -517,6 +684,30 @@ fn check(driver: Driver, exists: bool, tasks: &[Work]) {
     model.checker().spawn_bfs().join().assert_properties();
 }
 
+/// Checks that the model breaks the property `fault`, and keeps each other one. A fault of the
+/// code that a later change fixes.
+fn check_fault(driver: Driver, exists: bool, tasks: &[Work], fault: &str) {
+    let model = Lifecycle {
+        driver,
+        exists,
+        tasks: tasks.to_vec(),
+    };
+    let expected: BTreeSet<&str> = model
+        .properties()
+        .iter()
+        .filter(|property| property.expectation != Expectation::Always || property.name == fault)
+        .map(|property| property.name)
+        .collect();
+
+    let checker = model.checker().spawn_bfs().join();
+    let found: BTreeSet<&str> = checker.discoveries().keys().copied().collect();
+    assert_eq!(
+        found, expected,
+        "\nThe model no longer breaks only \"{fault}\". If the code doesn't have the fault now, \
+         move this scenario from `fault!` to `scenario!`.\n"
+    );
+}
+
 /// A migrate of `tenant` in `process`, whose listener of `TenantEntered` migrates `other`.
 fn migrate_with_a_listener(process: usize, tenant: usize, other: usize) -> Work {
     Work {
@@ -546,6 +737,25 @@ macro_rules! scenario {
     };
 }
 
+/// A scenario whose tasks break the property `$fault`: a fault that the code still has.
+macro_rules! fault {
+    ($name:ident, exists: $exists:expr, $tasks:expr, $fault:literal) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn on_sqlite() {
+                check_fault(Driver::Sqlite, $exists, &$tasks.map(Work::from), $fault);
+            }
+
+            #[test]
+            fn on_a_server() {
+                check_fault(Driver::Server, $exists, &$tasks.map(Work::from), $fault);
+            }
+        }
+    };
+}
+
 scenario!(two_creates_of_one_id, exists: false, [(0, Op::Create), (1, Op::Create)]);
 scenario!(a_delete_while_work_runs_as_the_tenant, exists: true, [(0, Op::Delete), (1, Op::Run)]);
 scenario!(a_delete_while_the_tenant_migrates, exists: true, [(0, Op::Delete), (1, Op::Migrate)]);
@@ -565,4 +775,15 @@ scenario!(
     two_tenants_whose_listeners_migrate_each_other,
     exists: true,
     [migrate_with_a_listener(0, 0, 1), migrate_with_a_listener(1, 1, 0)]
+);
+scenario!(a_down_and_an_up_while_the_tenant_migrates, exists: true, [(0, Op::Down), (1, Op::Migrate), (0, Op::Up)]);
+scenario!(an_up_while_the_tenant_is_created, exists: false, [(0, Op::Create), (1, Op::Up)]);
+
+// `delete` takes the tenant down, drops its database, and removes its row last. An `up` between
+// the drop and the removal brings up a tenant without a database, and a crash then keeps it so.
+fault!(
+    an_up_while_the_tenant_is_deleted,
+    exists: true,
+    [(0, Op::Delete), (1, Op::Up)],
+    "a tenant that is up has its tables"
 );
