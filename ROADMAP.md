@@ -26,7 +26,7 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 | GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. |
 | GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Makes it smaller, and checks it when the application compiles. |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
-| GAP-27 | `central(..)` around each database assertion in a test. | Stays. |
+| GAP-27 | `central(..)` around each database assertion in a test. | Stays. Closed by decision. |
 
 GAP-28 is closed. A `TenantTable` names the tenant column and the key column of one table.
 
@@ -71,6 +71,7 @@ GAP-28 is closed. A `TenantTable` names the tenant column and the key column of 
 - **Today.** `app.assert_database_count("projects", 1)` reads the table with no tenant, so the guard stops it. The test wraps it in `central(..)`.
 - **Why it stays.** The framework's assertions read the whole table, with no condition. No tenant can make them pass the guard.
 - **Decision.** Keep the wrapper. It is one call, and it says that the count spans tenants. The guard's error already names `central`.
+- **Closed.** By the decision. The guard doesn't skip the framework's assertions, and Tenantry has no assertions of its own. `a_database_assertion_on_a_tenant_table_runs_in_central` in `tests/guard.rs` pins the behaviour: an assertion passes in `central`, and the guard stops it outside `run` and `central`, and in `run`.
 
 ## Order of work
 
