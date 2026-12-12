@@ -93,7 +93,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "known",
             "delete_files",
             "central(remove)",
-            "destroyed",
+            "destroy",
             "dispatch",
         ],
     ),
