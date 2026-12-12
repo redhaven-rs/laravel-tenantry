@@ -294,6 +294,10 @@ let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
 ```
 
+A query built before `run` has no `tenant_id` condition, so the guard stops it with `Error::Unscoped`. The error names that cause, and says to build the query in the closure of `run`.
+
+A query built in one tenant and run in another reads the rows of the first tenant. The guard can't see it. See the framework limits.
+
 ### Relationships
 
 A relationship to a tenant table takes the same condition as its `filter`:
