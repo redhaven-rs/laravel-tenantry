@@ -477,11 +477,15 @@ async fn a_migration_cannot_delete_a_tenant(_app: Application) -> laravel::Resul
     Ok(())
 }
 
+/// Wakes the test when the listener that never ends starts.
+static LISTENING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 fn with_a_listener_that_never_ends() -> Application {
     let provider = TenantryServiceProvider::new().tenant_database(common::tenant_migrations());
     common::configure()
         .with_events(|events, _| {
             events.listen(async |_: Event<TenantEntered>| {
+                LISTENING.notify_one();
                 std::future::pending::<laravel::Result<()>>().await
             });
         })
@@ -492,19 +496,22 @@ fn with_a_listener_that_never_ends() -> Application {
         .create()
 }
 
+/// The create ends while its listener waits, not while it waits for a query. A query that ends
+/// before its end closes its connection, and the next connection to `sqlite::memory:` gets a new,
+/// empty database.
 #[laravel::test(app = with_a_listener_that_never_ends)]
 async fn a_create_that_ends_before_its_end_keeps_no_tenant(
     _app: Application,
 ) -> laravel::Result<()> {
-    let created = async {
-        tenants::create()
-            .id(tenant_id("unbuilt"))
-            .domain("unbuilt.test")
-            .await
+    let created = tenants::create()
+        .id(tenant_id("unbuilt"))
+        .domain("unbuilt.test");
+    let created = tokio::select! {
+        created = created => Some(created),
+        () = LISTENING.notified() => None,
     };
-    let created = tokio::time::timeout(std::time::Duration::from_millis(50), created).await;
 
-    assert!(created.is_err(), "the listener ends");
+    assert!(created.is_none(), "the listener ends");
     assert_eq!(tenants::find(tenant_id("unbuilt")).await?, None);
     assert_eq!(tenants::for_domain("unbuilt.test").await?, None);
     assert!(laravel::db::manager().connection("tenant_unbuilt").is_err());

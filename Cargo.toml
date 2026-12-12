@@ -67,7 +67,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["macros", "time"] }
 
 # Each target: the library, the tests, and `build.rs`. The rules for the library alone are at the
 # top of `src/lib.rs`. `clippy.toml` holds the banned functions and types.
