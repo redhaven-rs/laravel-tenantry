@@ -22,11 +22,12 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
-use syn::{Attribute, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, ItemStruct, Meta, Token};
+use syn::{Attribute, Expr, Field, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl};
+use syn::{ItemStruct, Meta, PathArguments, Token, Type, parenthesized, token};
 use syn::{parse_quote, parse_quote_spanned};
 
 const ABOVE_MODEL: &str = "`#[laravel_tenantry::tenant_model]` found no `#[model]` below it; put it \
@@ -37,6 +38,17 @@ const TAKES_COLUMN: &str = "`#[laravel_tenantry::tenant_model]` takes the tenant
 
 const ON_HOOKS: &str = "`#[laravel_tenantry::hooks]` goes on the `impl Hooks` of a tenant model";
 
+const CHECKED: [&str; 8] = [
+    "has_one",
+    "has_many",
+    "belongs_to",
+    "belongs_to_many",
+    "morph_one",
+    "morph_many",
+    "morph_to_many",
+    "morphed_by_many",
+];
+
 /// Makes a model a tenant model, whose rows belong to a tenant. It goes above `#[model]`, as in
 /// `#[laravel_tenantry::tenant_model] #[model] pub struct Project`.
 ///
@@ -46,6 +58,11 @@ const ON_HOOKS: &str = "`#[laravel_tenantry::hooks]` goes on the `impl Hooks` of
 /// A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the
 /// tenant column to the current tenant's ID. A model with `#[model(hooks)]` keeps its own
 /// `impl Hooks`, and marks it with `#[laravel_tenantry::hooks]`.
+///
+/// A relationship of the model to a tenant model takes that model's condition as its filter, as
+/// in `#[has_many(filter = Task::scope())]`. Without it, the model doesn't compile, and neither
+/// does a filter of another type. The check covers `has_one`, `has_many`, `belongs_to`,
+/// `belongs_to_many`, `morph_one`, `morph_many`, `morph_to_many`, and `morphed_by_many`.
 #[proc_macro_attribute]
 pub fn tenant_model(args: TokenStream, item: TokenStream) -> TokenStream {
     let expanded = tenant_model_of(args.into(), item.clone().into());
@@ -112,8 +129,12 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         }
     });
 
+    let checks = checks(name, model.fields.iter().filter_map(relationship));
+
     Ok(quote! {
         #model
+
+        #checks
 
         impl ::laravel_tenantry::TenantModel for #name {
             type Value = #value;
@@ -127,6 +148,145 @@ fn tenant_model_of(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
 
         #hooks
     })
+}
+
+struct Relationship<'a> {
+    field: &'a Ident,
+    kind: String,
+    related: &'a Type,
+    filter: Option<Expr>,
+}
+
+fn relationship(field: &Field) -> Option<Relationship<'_>> {
+    let (kind, attribute) = field.attrs.iter().find_map(|attribute| {
+        let kind = attribute.path().get_ident()?.to_string();
+        CHECKED
+            .contains(&kind.as_str())
+            .then_some((kind, attribute))
+    })?;
+    Some(Relationship {
+        field: field.ident.as_ref()?,
+        kind,
+        related: related(&field.ty)?,
+        filter: filter(attribute).ok()?,
+    })
+}
+
+fn related(ty: &Type) -> Option<&Type> {
+    let (_, related) = first_argument(ty)?;
+    match first_argument(related) {
+        Some((option, inner)) if option == "Option" => Some(inner),
+        _ => Some(related),
+    }
+}
+
+fn first_argument(ty: &Type) -> Option<(&Ident, &Type)> {
+    let Type::Path(path) = ty else { return None };
+    let last = path.path.segments.last()?;
+    let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+        return None;
+    };
+    match arguments.args.first()? {
+        GenericArgument::Type(argument) => Some((&last.ident, argument)),
+        _ => None,
+    }
+}
+
+fn filter(attribute: &Attribute) -> syn::Result<Option<Expr>> {
+    let mut filter = None;
+    if let Meta::Path(_) = attribute.meta {
+        return Ok(filter);
+    }
+    attribute.parse_nested_meta(|meta| {
+        if meta.path.is_ident("filter") {
+            filter = Some(meta.value()?.parse()?);
+        } else if meta.input.peek(Token![=]) {
+            meta.value()?.parse::<Expr>()?;
+        } else if meta.input.peek(token::Paren) {
+            let arguments;
+            parenthesized!(arguments in meta.input);
+            arguments.parse::<Tokens>()?;
+        }
+        Ok(())
+    })?;
+    Ok(filter)
+}
+
+fn checks<'a>(model: &Ident, relationships: impl Iterator<Item = Relationship<'a>>) -> Tokens {
+    let checks: Vec<_> = relationships
+        .map(|relationship| check(model, relationship))
+        .collect();
+    if checks.is_empty() {
+        return Tokens::new();
+    }
+    quote! {
+        const _: () = {
+            struct Related<R>(::core::marker::PhantomData<R>);
+            #(#checks)*
+        };
+    }
+}
+
+fn check(model: &Ident, relationship: Relationship<'_>) -> Tokens {
+    let Relationship {
+        field,
+        kind,
+        related,
+        filter,
+    } = relationship;
+    let field_name = field.unraw();
+    let related_name = quote!(#related).to_string().replace(' ', "");
+    let fix = format!("filter = {related_name}::scope()");
+    let (message, label, unfiltered, filter) = match filter {
+        None => (
+            format!(
+                "the relationship `{field_name}` of `{model}` has no filter, and `{related_name}` \
+                 is a tenant model"
+            ),
+            format!("add `{fix}` to its `#[{kind}]`"),
+            Some(quote!(
+                struct Unfiltered;
+            )),
+            quote_spanned!(field.span()=> Unfiltered),
+        ),
+        Some(filter) => (
+            format!(
+                "the filter of the relationship `{field_name}` of `{model}` is a `{{Self}}`, not \
+                 the condition of the tenant model `{related_name}`"
+            ),
+            format!("expected `{related_name}::scope()`"),
+            None,
+            quote!(#filter),
+        ),
+    };
+    let note = format!(
+        "a relationship to a tenant model reads only the current tenant's rows: write \
+         `#[{kind}({fix})]`, and `{related_name}::scope() & ..` to add a condition"
+    );
+    quote! {
+        const _: () = {
+            #[diagnostic::on_unimplemented(message = #message, label = #label, note = #note)]
+            trait Filter<R> {}
+
+            impl<R> Filter<R> for ::laravel_tenantry::TenantScope<R> {}
+
+            trait OfTenantModel<R> {
+                fn check<F: Filter<R>>(&self, _: F) {}
+            }
+
+            impl<R: ::laravel_tenantry::TenantModel> OfTenantModel<R> for Related<R> {}
+
+            trait OfOtherModel {
+                fn check<F>(&self, _: F) {}
+            }
+
+            impl<R> OfOtherModel for &Related<R> {}
+
+            #unfiltered
+
+            let _ = || (&Related::<#related>(::core::marker::PhantomData)).check(#filter);
+        };
+    }
 }
 
 fn column_of(args: Tokens) -> syn::Result<Ident> {
@@ -341,6 +501,99 @@ mod tests {
             ),
         );
         assert!(wrong.is_err());
+    }
+
+    fn checks_of(fields: &proc_macro2::TokenStream) -> String {
+        text(tenant_model_of(
+            quote!(),
+            quote!(
+                #[model]
+                pub struct Project {
+                    pub tenant_id: i64,
+                    #fields
+                }
+            ),
+        ))
+    }
+
+    #[test]
+    fn a_relationship_without_a_filter_names_the_filter() {
+        let checks = checks_of(&quote!(
+            #[has_many]
+            pub tasks: HasMany<Task>,
+        ));
+
+        assert!(checks.contains(
+            "\"the relationship `tasks` of `Project` has no filter, and `Task` is a tenant model\""
+        ));
+        assert!(checks.contains("\"add `filter = Task::scope()` to its `#[has_many]`\""));
+        assert!(checks.contains("`#[has_many(filter = Task::scope())]`"));
+        assert!(checks.contains("struct Unfiltered ;"));
+        assert!(checks.contains(
+            "Related :: < Task > (:: core :: marker :: PhantomData)) . check (Unfiltered)"
+        ));
+    }
+
+    #[test]
+    fn a_relationship_with_a_filter_checks_its_type() {
+        let checks = checks_of(&quote!(
+            #[has_one(foreign_key = "project_id", latest_of_many, of_many(Task::id, max), filter = Task::scope() & Task::done)]
+            pub task: HasOne<Option<crate::work::Task>>,
+        ));
+
+        assert!(checks.contains(
+            "\"the filter of the relationship `task` of `Project` is a `{Self}`, not the condition \
+             of the tenant model `crate::work::Task`\""
+        ));
+        assert!(checks.contains("`#[has_one(filter = crate::work::Task::scope())]`"));
+        assert!(checks.contains("check (Task :: scope () & Task :: done)"));
+        assert!(checks.contains("Related :: < crate :: work :: Task >"));
+        assert!(!checks.contains("Unfiltered"));
+    }
+
+    #[test]
+    fn each_relationship_with_a_related_model_is_checked() {
+        for kind in super::CHECKED {
+            let kind = syn::Ident::new(kind, proc_macro2::Span::call_site());
+            let checks = checks_of(&quote!(
+                #[serde(skip)]
+                #[#kind(Comment::commentable)]
+                pub related: Relation<Task>,
+            ));
+            assert!(checks.contains("Related :: < Task >"), "{kind}");
+        }
+        let boxed = checks_of(&quote!(
+            #[has_many]
+            pub tasks: HasMany<Box<Task>>,
+        ));
+        assert!(boxed.contains("Related :: < Box < Task > >"));
+    }
+
+    #[test]
+    fn other_fields_and_relationships_are_left_to_the_guard() {
+        let checks = checks_of(&quote!(
+            pub name: String,
+            pub tags: Vec<String>,
+            #[morph_to]
+            pub commentable: MorphTo<Commentable>,
+            #[has_many_through(Project::environments, Environment::deployments)]
+            pub deployments: HasManyThrough<Deployment>,
+            #[has_many = 1]
+            pub broken: HasMany<Task>,
+            #[has_many(filter)]
+            pub empty: HasMany<Task>,
+            #[has_many]
+            pub array: [Task; 1],
+            #[has_many]
+            pub lifetime: HasMany<'static>,
+            #[has_many]
+            pub bare: HasMany,
+            #[laravel::model::has_many]
+            pub path: HasMany<Task>,
+        ));
+
+        assert!(!checks.contains("Related"));
+        assert!(!checks.contains("const _"));
     }
 
     #[test]
