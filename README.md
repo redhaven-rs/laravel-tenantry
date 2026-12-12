@@ -326,6 +326,19 @@ A relationship to a tenant model takes the same condition as its `filter`:
 pub projects: HasMany<Project>,
 ```
 
+`&` adds a condition of your own to the tenant's condition:
+
+```rust
+#[has_many(filter = Project::scope() & Project::name.ne("Archived"))]
+pub active_projects: HasMany<Project>,
+```
+
+On a tenant model, `#[laravel_tenantry::tenant_model]` checks each relationship when the application compiles. A relationship to a tenant model needs `filter = Project::scope()`. Without it, the model doesn't compile, and the error names the relationship and the filter. A filter of another type doesn't compile either, such as `laravel_tenantry::scope(Project::tenant_id)`. A relationship to a model that isn't a tenant model needs no filter.
+
+The check doesn't write the filter, and it runs nothing. The filter stays in the attribute, where the query is built.
+
+It checks `has_one`, `has_many`, `belongs_to`, `belongs_to_many`, `morph_one`, `morph_many`, `morph_to_many`, and `morphed_by_many`. A through relationship reads the tenant model's rows through the intermediate model's relationship. That relationship takes the filter, and the intermediate model's attribute checks it. The guard checks the rest when they run: a `morph_to`, and each relationship of a model that isn't a tenant model.
+
 ### New models
 
 `#[laravel_tenantry::tenant_model]` gives the model a `creating` hook that sets `tenant_id` to the current tenant's ID, so no handler has to. A `tenant_id` in the request's input can't override it. In `central`, and outside a tenant, the create fails with `Error::NoTenant`.

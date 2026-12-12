@@ -1,6 +1,7 @@
 //! Tenant models: the models of tenant tables, which `#[tenant_model]` marks.
 
 use std::marker::PhantomData;
+use std::ops::BitAnd;
 use std::str::FromStr;
 
 use laravel::db::{Builder, Condition, IntoCondition, IntoExpr};
@@ -180,6 +181,96 @@ pub trait TenantHooks: Hooks {}
 /// The condition that a row of the tenant model `M` belongs to the current tenant, which
 /// [`TenantModel::scope`] returns. `filter` takes it, and so does a relationship's `filter`
 /// option.
+///
+/// A tenant model's relationship to another tenant model takes it as its filter. `&` adds a
+/// condition, and keeps the type:
+///
+/// ```no_run
+/// use laravel::model::{BelongsTo, HasMany, model};
+/// use laravel_tenantry::TenantModel;
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Project {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     pub user_id: i64,
+///     #[has_many(filter = Task::scope())]
+///     pub tasks: HasMany<Task>,
+///     #[has_many(filter = Task::scope() & Task::name.ne("Done"))]
+///     pub open_tasks: HasMany<Task>,
+///     #[belongs_to]
+///     pub user: BelongsTo<User>,
+/// }
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Task {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     pub project_id: i64,
+///     pub name: String,
+/// }
+///
+/// #[model]
+/// pub struct User {
+///     pub id: i64,
+/// }
+/// ```
+///
+/// `User` isn't a tenant model, so its relationship needs no filter. A relationship to a tenant
+/// model without the filter doesn't compile:
+///
+/// ```compile_fail,E0277
+/// use laravel::model::{HasMany, model};
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Project {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     #[has_many]
+///     pub tasks: HasMany<Task>,
+/// }
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Task {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     pub project_id: i64,
+/// }
+/// ```
+///
+/// Nor does a filter of another type, such as a condition without the tenant:
+///
+/// ```compile_fail,E0277
+/// use laravel::model::{HasMany, model};
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Project {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     #[has_many(filter = Task::name.ne("Done"))]
+///     pub tasks: HasMany<Task>,
+/// }
+///
+/// #[laravel_tenantry::tenant_model]
+/// #[model]
+/// pub struct Task {
+///     pub id: i64,
+///     pub tenant_id: i64,
+///     pub project_id: i64,
+///     pub name: String,
+/// }
+/// ```
+///
+/// The check covers `has_one`, `has_many`, `belongs_to`, `belongs_to_many`, `morph_one`,
+/// `morph_many`, `morph_to_many`, and `morphed_by_many`. A through relationship reads the tenant
+/// model's rows through the intermediate model's relationship, which that model's attribute
+/// checks. The guard checks a `morph_to`, and each relationship of a model that isn't a tenant
+/// model, when it runs.
 #[must_use]
 pub struct TenantScope<M> {
     condition: Condition,
@@ -189,5 +280,19 @@ pub struct TenantScope<M> {
 impl<M> IntoCondition for TenantScope<M> {
     fn into_condition(self) -> Option<Condition> {
         Some(self.condition)
+    }
+}
+
+/// Adds a condition to the tenant's condition, as in
+/// `filter = Task::scope() & Task::name.ne("Done")`. The result is still the condition of the
+/// tenant model `M`, so a relationship of a tenant model takes it.
+impl<M, C: Into<Condition>> BitAnd<C> for TenantScope<M> {
+    type Output = Self;
+
+    fn bitand(self, condition: C) -> Self {
+        Self {
+            condition: self.condition & condition,
+            model: PhantomData,
+        }
     }
 }

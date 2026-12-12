@@ -24,7 +24,7 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 | --- | --- | --- |
 | GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closed: `#[laravel_tenantry::tenant_model]` writes the hook. |
 | GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. The `Unscoped` error names a query built before `run`. A query built in one tenant and run in another stays. |
-| GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Makes it smaller, and checks it when the application compiles. |
+| GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Done: the filter is `filter = Project::scope()`, and `#[laravel_tenantry::tenant_model]` checks it when the application compiles. The relationships of other models stay with the guard. |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
 | GAP-27 | `central(..)` around each database assertion in a test. | Stays. Closed by decision. |
 
@@ -56,11 +56,19 @@ Done. The application writes no hook for a tenant model.
 
 ### GAP-25: each relationship names the filter
 
-- **Today.** `#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stops a relationship without it, when the relationship's query runs.
-- **Why the filter stays.** The framework removed model-wide scopes so that a filter shows where the query is built. A relationship's `filter` is that place.
-- **Plan.** `TenantModel` gives `Project::scope()`, so the filter is `filter = Project::scope()`. On a model with `#[laravel_tenantry::tenant_model]`, the attribute checks each relationship. A relationship to a tenant model without `filter = Project::scope()` doesn't compile, and the error names the filter.
-- **Stays.** A model that isn't a tenant model doesn't carry the attribute. The guard still checks its relationships when they run.
-- **Done when.** A tenant model with a `#[has_many]` to another tenant model and no filter doesn't compile, and the error names `filter = Project::scope()`.
+Done for tenant models. A relationship of a tenant model to another tenant model without its filter doesn't compile.
+
+- **Before.** `#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stopped a relationship without it, when the relationship's query ran.
+- **Why the filter stays.** The framework removed model-wide scopes so that a filter shows where the query is built. A relationship's `filter` is that place. So Tenantry checks the filter, and doesn't write it.
+- **What Tenantry has now.** The filter is `filter = Project::scope()`, a `TenantScope<Project>`. On a model with `#[laravel_tenantry::tenant_model]`, the attribute checks each relationship:
+  - A relationship to a tenant model without `filter = Project::scope()` doesn't compile. The error names the relationship and the filter.
+  - A filter of another type doesn't compile either, such as `laravel_tenantry::scope(Project::tenant_id)` or the scope of another tenant model.
+  - `Project::scope() & ..` adds a condition, and is still a `TenantScope<Project>`.
+  - A relationship to a model that isn't a tenant model needs no filter.
+  - The check is in the types. It runs nothing, and writes no filter.
+  - It checks `has_one`, `has_many`, `belongs_to`, `belongs_to_many`, `morph_one`, `morph_many`, `morph_to_many`, and `morphed_by_many`. A through relationship reads the related rows through the intermediate model's relationship, which takes the filter. The intermediate model's attribute checks that one.
+- **Stays.** A model that isn't a tenant model doesn't carry the attribute. The guard still checks its relationships when they run. It also checks a `morph_to`, whose related models are the variants of an enum, and the join table of a `belongs_to_many`.
+- **Done when.** A tenant model with a `#[has_many]` to another tenant model and no filter doesn't compile, and the error names `filter = Project::scope()`. The `compile_fail` examples of `TenantScope` check it, and `tests/model.rs` checks the filtered relationships and the guard.
 
 ### GAP-26: the guard stops `find`, route model binding, and models in jobs
 
