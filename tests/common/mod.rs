@@ -13,21 +13,22 @@ use std::task::Poll;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
-use laravel::model::{Draft, HasMany, Hooks, create, model, row};
+use laravel::model::{HasMany, create, model, row};
 use laravel::testing::prelude::*;
-use laravel_tenantry::{TenantId, TenantryServiceProvider};
+use laravel_tenantry::{TenantId, TenantModel, TenantryServiceProvider};
 
 #[model]
 pub struct User {
     pub id: i64,
     pub name: String,
-    #[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]
+    #[has_many(filter = Project::scope())]
     pub projects: HasMany<Project>,
     #[has_many]
     pub unscoped_projects: HasMany<Project>,
 }
 
-#[model(hooks)]
+#[laravel_tenantry::tenant_model]
+#[model]
 pub struct Project {
     pub id: i64,
     pub tenant_id: i64,
@@ -35,23 +36,11 @@ pub struct Project {
     pub name: String,
 }
 
-impl Hooks for Project {
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait declares the hook async"
-    )]
-    async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
-        project.set(Project::tenant_id, laravel_tenantry::id()?);
-
-        Ok(())
-    }
-}
-
 /// An application with one database, in which `projects` is a tenant table.
 pub fn create() -> Application {
     configure()
         .with_providers(|providers| {
-            providers.add(TenantryServiceProvider::new().tenant_table("projects"));
+            providers.add(TenantryServiceProvider::new().tenant_model::<Project>());
         })
         .refresh_database()
         .create()

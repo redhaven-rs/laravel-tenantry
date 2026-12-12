@@ -2247,6 +2247,7 @@ dependencies = [
  "laravel-tenantry-database-url",
  "laravel-tenantry-guard",
  "laravel-tenantry-host",
+ "laravel-tenantry-macros",
  "proc-macro2",
  "proptest",
  "serde",
@@ -2274,6 +2275,15 @@ name = "laravel-tenantry-host"
 version = "0.2.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "laravel-tenantry-macros"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

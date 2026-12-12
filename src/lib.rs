@@ -6,7 +6,8 @@
 //! - **One database.** Tenant rows share tables and carry a `tenant_id`. Name those tables with
 //!   [`TenantryServiceProvider::tenant_table`], and filter queries with [`scope`]. A query on a
 //!   tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
-//!   A [`TenantTable`] gives the column another name.
+//!   A [`TenantTable`] gives the column another name. A [`TenantModel`] gives its table, sets
+//!   its tenant on create, and has the query of the current tenant.
 //! - **A database for each tenant.** Describe the databases with
 //!   [`TenantryServiceProvider::tenant_database`]. In [`run`], the tenant's database is the
 //!   default connection, and [`migrate`] builds it.
@@ -38,6 +39,7 @@ mod guard;
 mod host;
 mod identify;
 pub mod impersonation;
+mod model;
 mod registry;
 mod tenant;
 
@@ -57,6 +59,7 @@ use self::guard::Guard;
 pub use self::guard::TenantTable;
 use self::identify::{By, Stored};
 pub use self::identify::{Resolver, by, require_central, require_tenant, throttle};
+pub use self::model::{TenantHooks, TenantModel, TenantScope, hooks, tenant_model};
 pub use self::registry::{
     TenantCreated, TenantDeleted, TenantUpdated, in_tenant, migrate, run, tenant,
 };
@@ -129,6 +132,31 @@ impl TenantryServiceProvider {
     pub fn tenant_table(mut self, table: impl Into<TenantTable>) -> Self {
         self.tenancy.tables.push(table.into());
         self
+    }
+
+    /// Marks the table of the [tenant model](TenantModel) `M` as a tenant table, with the model's
+    /// tenant column and key, as [`tenant_table`](Self::tenant_table) does.
+    ///
+    /// ```no_run
+    /// use laravel::model::model;
+    /// use laravel_tenantry::TenantryServiceProvider;
+    ///
+    /// #[laravel_tenantry::tenant_model(column = team_id)]
+    /// #[model]
+    /// pub struct Document {
+    ///     #[key]
+    ///     pub uuid: String,
+    ///     pub team_id: i64,
+    /// }
+    ///
+    /// TenantryServiceProvider::new().tenant_model::<Document>();
+    /// ```
+    #[must_use]
+    pub fn tenant_model<M: TenantModel>(self) -> Self {
+        let table = TenantTable::new(M::META.table)
+            .column(M::COLUMN.name())
+            .key(M::META.key.name());
+        self.tenant_table(table)
     }
 
     /// Finds the tenant of each request in the `web` and `api` groups, and runs the request as

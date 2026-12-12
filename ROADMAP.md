@@ -22,7 +22,7 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 
 | Gap | What the application writes today | Tenantry's part |
 | --- | --- | --- |
-| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closes it. |
+| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closed: `#[laravel_tenantry::tenant_model]` writes the hook. |
 | GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. The `Unscoped` error names a query built before `run`. A query built in one tenant and run in another stays. |
 | GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Makes it smaller, and checks it when the application compiles. |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
@@ -32,14 +32,17 @@ GAP-28 is closed. A `TenantTable` names the tenant column and the key column of 
 
 ### GAP-23: a hook on each model sets `tenant_id`
 
-- **Today.** Each tenant model has `impl Hooks` with a `creating` function that calls `laravel_tenantry::id()`. A model without it fails at insert, because the guard stops an insert without a `tenant_id`.
+Done. The application writes no hook for a tenant model.
+
+- **Before.** Each tenant model had `impl Hooks` with a `creating` function that calls `laravel_tenantry::id()`. The framework stops a model that forgets it. Without `#[model(hooks)]`, `create!` without a `tenant_id` doesn't compile. With `hooks`, and a hook that doesn't set `tenant_id`, the framework fails the create when it runs.
 - **Why the application can't share a hook.** A model has one `impl Hooks`, and the application owns it. The framework has no `Creating` event: its model events come after the write.
-- **Plan.** A new crate, `crates/macros`, gives the attribute `#[laravel_tenantry::tenant_model]`. It goes above `#[model]`:
+- **What Tenantry has now.** The crate `crates/macros` gives the attribute `#[laravel_tenantry::tenant_model]`. It goes above `#[model]`:
   - It implements the trait `laravel_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
-  - A model without `#[model(hooks)]` gets an `impl Hooks` whose `creating` sets the tenant column.
+  - A model without `#[model(hooks)]` gets `hooks`, and an `impl Hooks` whose `creating` sets the tenant column.
   - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[laravel_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
   - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key.
-- **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own.
+  - `TenantModel` gives `Project::ours()`, the model's query with the current tenant's condition, and `Project::scope()`, the condition alone. `scope()` returns a `TenantScope<Project>`, which `filter` and a relationship's `filter` take.
+- **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own. `tests/model.rs` checks it.
 
 ### GAP-24: a query built outside `run` has no tenant
 
