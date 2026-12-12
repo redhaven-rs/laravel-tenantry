@@ -203,7 +203,7 @@ fn the_lifecycle_model_has_the_awaits_of_src() {
     let model = Model::read();
     let mut broken = Vec::new();
     for name in &model.named {
-        let Some(code) = functions.get(name) else {
+        let Some(Function { awaits: code, .. }) = functions.get(name) else {
             continue;
         };
         match model.awaits.get(name) {
@@ -228,6 +228,98 @@ fn the_lifecycle_model_has_the_awaits_of_src() {
             "`AWAITS` in tests/lifecycle.rs has `{name}`, and no doc of the model names it. Name \
              it in the doc of the step that models it, or remove it from `AWAITS`."
         ));
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn each_async_call_of_the_lifecycle_model_is_in_it_or_outside_it() {
+    let functions = functions();
+    let model = Model::read();
+    let mut broken = Vec::new();
+    let mut called = BTreeSet::new();
+    for name in &model.named {
+        let Some(function) = functions.get(name) else {
+            continue;
+        };
+        for call in &function.calls {
+            called.insert(call);
+            if !model.named.contains(call) && !model.outside.contains_key(call) {
+                broken.push(format!(
+                    "`{name}` calls `{call}`, an `async fn` of src/, and tests/lifecycle.rs \
+                     neither models it nor has it in `OUTSIDE_THE_MODEL`. Another task can run at \
+                     each `.await` inside it, such as one that waits for a lock. If that task can \
+                     change what the model checks, model it: name `{call}` in the doc of the step \
+                     that models it, and add its `.await`s to `AWAITS`. Else add it to \
+                     `OUTSIDE_THE_MODEL`, with why."
+                ));
+            }
+        }
+    }
+    for name in model.outside.keys() {
+        if model.named.contains(name) {
+            broken.push(format!(
+                "`OUTSIDE_THE_MODEL` in tests/lifecycle.rs has `{name}`, and a doc of the model \
+                 names it. A function is in the model or outside it. Remove it from \
+                 `OUTSIDE_THE_MODEL`, or its name from the doc."
+            ));
+        } else if !called.contains(name) {
+            broken.push(format!(
+                "`OUTSIDE_THE_MODEL` in tests/lifecycle.rs has `{name}`, and no function of the \
+                 model calls it. Remove it from `OUTSIDE_THE_MODEL`."
+            ));
+        }
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn no_name_of_a_deployment_starts_another() {
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut names = Vec::new();
+    let mut broken = Vec::new();
+    for entry in fs::read_dir(tests).expect("tests/ is readable") {
+        let path = entry.expect("tests/ is readable").path();
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let file = format!(
+            "tests/{}",
+            path.file_name().expect("a file").to_string_lossy()
+        );
+        let text = fs::read_to_string(&path).expect("a test file is readable");
+        let mut found = Deployments::default();
+        found.visit_file(&syn::parse_file(&text).expect("a test file parses"));
+        for (name, line) in found.0 {
+            match name {
+                Some(name) => names.push((name, format!("{file}:{line}"))),
+                None => broken.push(format!(
+                    "{file}:{line} names a `Deployment` with no string literal. Give \
+                     `Deployment::new` the name itself, such as `Deployment::new(\"held\")`, so \
+                     that tests/architecture.rs can read it."
+                )),
+            }
+        }
+    }
+    assert!(
+        !names.is_empty(),
+        "No test file calls `Deployment::new`. If the tests that drop databases by a prefix name \
+         it in another way now, read that way here."
+    );
+    for (name, at) in &names {
+        for (other, other_at) in &names {
+            if at != other_at && other.starts_with(name.as_str()) {
+                broken.push(format!(
+                    "{at} names a `Deployment` `{name}`, and {other_at} names one `{other}`, \
+                     which starts with it. On a database server, the setup of a test drops each \
+                     database whose name starts with its prefix, so the two tests drop each \
+                     other's databases now and then. Rename one, so that neither name starts the \
+                     other."
+                ));
+            }
+        }
     }
 
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
@@ -620,13 +712,20 @@ struct Model {
     named: BTreeSet<String>,
     /// Its `AWAITS`: each function, with the calls that it awaits, as `Functions` finds them.
     awaits: BTreeMap<String, Vec<String>>,
+    /// Its `OUTSIDE_THE_MODEL`: each function, with why the model has no step in it.
+    outside: BTreeMap<String, String>,
 }
 
 impl Model {
     fn read() -> Self {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lifecycle.rs");
         let text = fs::read_to_string(path).expect("tests/lifecycle.rs is readable");
-        let named: BTreeSet<String> = text
+        let docs: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("//"))
+            .collect();
+        let named: BTreeSet<String> = docs
+            .join("\n")
             .split('`')
             .skip(1)
             .step_by(2)
@@ -649,96 +748,219 @@ impl Model {
         );
 
         let file = syn::parse_file(&text).expect("tests/lifecycle.rs parses");
-        let awaits = file
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Const(item) if item.ident == "AWAITS" => Some(&*item.expr),
-                _ => None,
-            })
-            .expect("tests/lifecycle.rs has `const AWAITS`");
-        let strings = |expr: &syn::Expr| -> Vec<String> {
-            let syn::Expr::Reference(reference) = expr else {
-                panic!("an entry of `AWAITS` is `&[...]`");
-            };
-            let syn::Expr::Array(array) = &*reference.expr else {
-                panic!("an entry of `AWAITS` is `&[...]`");
-            };
-            array
-                .elems
-                .iter()
-                .map(|element| match element {
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(text),
-                        ..
-                    }) => text.value(),
-                    _ => panic!("`AWAITS` holds strings"),
-                })
-                .collect()
-        };
-        let syn::Expr::Reference(reference) = awaits else {
-            panic!("`AWAITS` is `&[...]`");
-        };
-        let syn::Expr::Array(entries) = &*reference.expr else {
-            panic!("`AWAITS` is `&[...]`");
-        };
-        let awaits = entries
-            .elems
-            .iter()
-            .map(|entry| match entry {
-                syn::Expr::Tuple(tuple) if tuple.elems.len() == 2 => {
-                    let name = match &tuple.elems[0] {
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(name),
-                            ..
-                        }) => name.value(),
-                        _ => panic!("an entry of `AWAITS` starts with a function's name"),
-                    };
-                    (name, strings(&tuple.elems[1]))
-                }
-                _ => panic!("an entry of `AWAITS` is `(name, &[awaits])`"),
+        let awaits = pairs(&file, "AWAITS")
+            .into_iter()
+            .map(|(name, awaits)| {
+                let awaits = array(awaits, "an entry of `AWAITS`")
+                    .into_iter()
+                    .map(string);
+                (name, awaits.collect())
             })
             .collect();
+        let outside = pairs(&file, "OUTSIDE_THE_MODEL")
+            .into_iter()
+            .map(|(name, why)| (name, string(why)))
+            .collect();
 
-        Self { named, awaits }
+        Self {
+            named,
+            awaits,
+            outside,
+        }
     }
 }
 
-/// Each function of src/, as `module::function` or `module::Type::method`, with the calls that it
-/// awaits. A method is there as `module::method` too.
-fn functions() -> BTreeMap<String, Vec<String>> {
-    let mut functions = BTreeMap::new();
-    for (module, text) in files() {
-        let mut found = Functions::default();
-        found.visit_file(&syn::parse_file(&text).expect("a file of src/ parses"));
-        functions.extend(
-            found
-                .found
-                .into_iter()
-                .map(|(name, awaits)| (format!("{module}::{name}"), awaits)),
-        );
+/// The entries of `const name: &[(&str, ..)]` in `file`, each with its string first.
+fn pairs<'a>(file: &'a syn::File, name: &str) -> Vec<(String, &'a syn::Expr)> {
+    let list = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Const(item) if item.ident == name => Some(&*item.expr),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("tests/lifecycle.rs has `const {name}`"));
+    array(list, &format!("`{name}`"))
+        .iter()
+        .map(|entry| match entry {
+            syn::Expr::Tuple(tuple) if tuple.elems.len() == 2 => {
+                (string(&tuple.elems[0]), &tuple.elems[1])
+            }
+            _ => panic!("an entry of `{name}` is a pair"),
+        })
+        .collect()
+}
+
+/// The elements of `&[...]`. `what` names `expr` in the panic when it is something else.
+fn array<'a>(expr: &'a syn::Expr, what: &str) -> Vec<&'a syn::Expr> {
+    if let syn::Expr::Reference(reference) = expr
+        && let syn::Expr::Array(array) = &*reference.expr
+    {
+        return array.elems.iter().collect();
     }
-    functions
+    panic!("{what} is `&[...]`");
+}
+
+/// The text of a string literal of tests/lifecycle.rs.
+fn string(expr: &syn::Expr) -> String {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => text.value(),
+        _ => panic!(
+            "tests/lifecycle.rs:{} has no string where tests/architecture.rs reads one",
+            expr.span().start().line
+        ),
+    }
+}
+
+/// A function of src/.
+struct Function {
+    /// The calls that it awaits, as `Functions` finds them.
+    awaits: Vec<String>,
+    /// Each `async fn` of src/ that it calls by its path, as `module::function`. A method call
+    /// isn't there: the syntax doesn't say its type.
+    calls: BTreeSet<String>,
+}
+
+/// Each function of src/, as `module::function` or `module::Type::method`. A method is there as
+/// `module::method` too.
+fn functions() -> BTreeMap<String, Function> {
+    let files: Vec<(String, syn::File)> = files()
+        .into_iter()
+        .map(|(module, text)| {
+            let file = syn::parse_file(&text).expect("a file of src/ parses");
+            (module, file)
+        })
+        .collect();
+    let visit = |asynchronous: &BTreeSet<String>| {
+        let mut functions = Vec::new();
+        for (module, file) in &files {
+            let mut found = Functions {
+                asynchronous: asynchronous.clone(),
+                ..Functions::default()
+            };
+            found.visit_file(file);
+            let found = found.found.into_iter();
+            functions.extend(found.map(|(name, function)| (module.clone(), name, function)));
+        }
+        functions
+    };
+    let asynchronous: BTreeSet<String> = visit(&BTreeSet::new())
+        .into_iter()
+        .filter(|(.., function)| function.is_async)
+        .map(|(module, name, _)| format!("{module}::{name}"))
+        .collect();
+    let bare = asynchronous
+        .iter()
+        .filter_map(|name| name.rsplit("::").next().map(str::to_owned))
+        .collect();
+    let root = files
+        .iter()
+        .find(|(module, _)| module == "lib")
+        .map_or_default(|(_, lib)| root_names(lib));
+    let imports: BTreeMap<&str, BTreeMap<String, String>> = files
+        .iter()
+        .map(|(module, file)| (module.as_str(), imports(file, &root)))
+        .collect();
+
+    visit(&bare)
+        .into_iter()
+        .map(|(module, name, found)| {
+            let calls = found
+                .paths
+                .iter()
+                .map(|path| resolve(path, &module, &imports[module.as_str()], &root))
+                .filter(|call| asynchronous.contains(call))
+                .collect();
+            let function = Function {
+                awaits: found.awaits,
+                calls,
+            };
+            (format!("{module}::{name}"), function)
+        })
+        .collect()
+}
+
+/// The names that a file takes from the crate with `use crate::...`, each as
+/// `module::function`, such as `tenant::central` for `central`.
+fn imports(file: &syn::File, root: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let paths = file.items.iter().flat_map(|item| match item {
+        Item::Use(item) => expand(&item.tree),
+        _ => Vec::new(),
+    });
+    paths
+        .filter_map(|path| match path.as_slice() {
+            [first, ..] if first != "crate" => None,
+            [_, name] => root
+                .get(name)
+                .map(|module| (name.clone(), format!("{module}::{name}"))),
+            [_, rest @ .., name] => Some((name.clone(), format!("{}::{name}", rest.join("::")))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The function of src/ that `path` names in `module`, as `module::function`.
+fn resolve(
+    path: &[String],
+    module: &str,
+    imports: &BTreeMap<String, String>,
+    root: &BTreeMap<String, String>,
+) -> String {
+    match path {
+        [first, name] if first == "crate" => root
+            .get(name)
+            .map_or_default(|module| format!("{module}::{name}")),
+        [first, rest @ ..] if first == "crate" => rest.join("::"),
+        [first, _, ..] if LAYERS.contains(&first.as_str()) => path.join("::"),
+        [name] => imports
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{module}::{name}")),
+        _ => format!("{module}::{}", path.join("::")),
+    }
 }
 
 /// The functions of a file, outside its tests, as `function` or `Type::method`. Each has the
 /// calls that it awaits, in the order of the code: `prepare` for `prepare(tenant).await`,
 /// `dispatch` for `event.dispatch().await`, and `central(free)` for `central(|| free(tenant))`.
 /// A local variable is the call that it holds: `destroy` for `let gone = destroy(..); gone.await`.
+/// A future of src/ in an argument is in the call too: `in_one_process(with_the_lock_of_0_1)` for
+/// `let locked = with_the_lock_of_0_1(..); in_one_process(unlocked, &connection, locked).await`.
 #[derive(Default)]
 struct Functions {
-    found: BTreeMap<String, Vec<String>>,
+    /// The name of each `async fn` of src/, without its module or type, such as `destroy`.
+    asynchronous: BTreeSet<String>,
+    found: BTreeMap<String, Found>,
     /// The function that the visit is in, innermost last.
     within: Vec<String>,
     /// For each function of `within`, the call that each of its local variables holds.
-    locals: Vec<BTreeMap<String, String>>,
+    locals: Vec<BTreeMap<String, Held>>,
     /// The type of the `impl` that the visit is in.
     of_type: Option<String>,
 }
 
+/// What `Functions` finds in one function.
+#[derive(Default)]
+struct Found {
+    is_async: bool,
+    awaits: Vec<String>,
+    /// The path of each call, such as `["database", "destroy"]`. `Self` is the type of the `impl`.
+    paths: Vec<Vec<String>>,
+}
+
+/// The call that a local variable holds.
+struct Held {
+    call: String,
+    /// The call is of an `async fn` of src/, so the variable holds its future.
+    future: bool,
+}
+
 impl Functions {
-    fn enter(&mut self, name: String) {
-        self.found.entry(name.clone()).or_default();
+    fn enter(&mut self, name: String, is_async: bool) {
+        self.found.entry(name.clone()).or_default().is_async = is_async;
         self.within.push(name);
         self.locals.push(BTreeMap::new());
     }
@@ -747,54 +969,133 @@ impl Functions {
         self.within.pop();
         self.locals.pop();
     }
+
+    fn calls(&self) -> Calls<'_> {
+        static NO_LOCALS: BTreeMap<String, Held> = BTreeMap::new();
+        Calls {
+            locals: self.locals.last().unwrap_or(&NO_LOCALS),
+            asynchronous: &self.asynchronous,
+        }
+    }
 }
 
-/// The name of the call that `expr` awaits. `locals` holds the call of each local variable.
-fn awaited(expr: &syn::Expr, locals: &BTreeMap<String, String>) -> String {
-    let awaited = |expr: &syn::Expr| awaited(expr, locals);
-    let last = |path: &syn::Path| {
-        path.segments
-            .last()
-            .map_or_default(|segment| segment.ident.to_string())
-    };
-    match expr {
-        syn::Expr::Call(call) => {
-            let callee = match &*call.func {
-                syn::Expr::Path(path) => path.path.clone(),
-                other => return awaited(other),
-            };
-            let is_a_pin = callee.segments.len() == 2 && last(&callee) == "pin";
-            if let (true, Some(pinned)) = (is_a_pin, call.args.first()) {
-                return awaited(pinned);
+/// Reads the calls in an expression of the function that the visit is in.
+struct Calls<'a> {
+    locals: &'a BTreeMap<String, Held>,
+    asynchronous: &'a BTreeSet<String>,
+}
+
+impl Calls<'_> {
+    /// The name of the call that `expr` awaits.
+    fn awaited(&self, expr: &syn::Expr) -> String {
+        match expr {
+            syn::Expr::Call(call) => {
+                let callee = match &*call.func {
+                    syn::Expr::Path(path) => &path.path,
+                    other => return self.awaited(other),
+                };
+                if let (true, Some(pinned)) = (is_a_pin(callee), call.args.first()) {
+                    return self.awaited(pinned);
+                }
+                let inner: Vec<String> = call
+                    .args
+                    .iter()
+                    .filter_map(|argument| match argument {
+                        syn::Expr::Closure(closure) => Some(self.awaited(&closure.body)),
+                        other => self.future(other),
+                    })
+                    .collect();
+                if inner.is_empty() {
+                    last(callee)
+                } else {
+                    format!("{}({})", last(callee), inner.join(", "))
+                }
             }
-            let closure = call.args.iter().find_map(|argument| match argument {
-                syn::Expr::Closure(closure) => Some(awaited(&closure.body)),
-                _ => None,
-            });
-            match closure {
-                Some(inner) => format!("{}({inner})", last(&callee)),
-                None => last(&callee),
+            syn::Expr::MethodCall(call) => call.method.to_string(),
+            syn::Expr::Path(path) => {
+                let name = last(&path.path);
+                match path.path.get_ident().and_then(|_| self.locals.get(&name)) {
+                    Some(held) => held.call.clone(),
+                    None => name,
+                }
             }
-        }
-        syn::Expr::MethodCall(call) => call.method.to_string(),
-        syn::Expr::Path(path) => {
-            let name = last(&path.path);
-            match path.path.get_ident().and_then(|_| locals.get(&name)) {
-                Some(call) => call.clone(),
-                None => name,
-            }
-        }
-        syn::Expr::Field(field) => match &field.member {
-            syn::Member::Named(name) => name.to_string(),
-            syn::Member::Unnamed(index) => index.index.to_string(),
-        },
-        syn::Expr::Paren(inner) => awaited(&inner.expr),
-        syn::Expr::Async(_) => "async".to_owned(),
-        syn::Expr::Block(block) => match block.block.stmts.last() {
-            Some(syn::Stmt::Expr(last, None)) => awaited(last),
+            syn::Expr::Field(field) => match &field.member {
+                syn::Member::Named(name) => name.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            },
+            syn::Expr::Paren(inner) => self.awaited(&inner.expr),
+            syn::Expr::Async(_) => "async".to_owned(),
+            syn::Expr::Block(block) => match block.block.stmts.last() {
+                Some(syn::Stmt::Expr(last, None)) => self.awaited(last),
+                _ => "_".to_owned(),
+            },
             _ => "_".to_owned(),
-        },
-        _ => "_".to_owned(),
+        }
+    }
+
+    /// The name of the future of src/ that `expr` is: a call of an `async fn` of src/, pinned or
+    /// not, or a local variable that holds one. `None` for any other value.
+    fn future(&self, expr: &syn::Expr) -> Option<String> {
+        match expr {
+            syn::Expr::Paren(inner) => self.future(&inner.expr),
+            syn::Expr::Call(call) => match &*call.func {
+                syn::Expr::Path(path) if is_a_pin(&path.path) => {
+                    call.args.first().and_then(|pinned| self.future(pinned))
+                }
+                syn::Expr::Path(path) if self.asynchronous.contains(&last(&path.path)) => {
+                    Some(self.awaited(expr))
+                }
+                _ => None,
+            },
+            syn::Expr::Path(path) => path
+                .path
+                .get_ident()
+                .and_then(|name| self.locals.get(&name.to_string()))
+                .filter(|held| held.future)
+                .map(|held| held.call.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The last segment of `path`, such as `destroy` of `database::destroy`.
+fn last(path: &syn::Path) -> String {
+    path.segments
+        .last()
+        .map_or_default(|segment| segment.ident.to_string())
+}
+
+/// `Box::pin` or `pin::pin`, whose future is its argument's.
+fn is_a_pin(path: &syn::Path) -> bool {
+    path.segments.len() == 2 && last(path) == "pin"
+}
+
+/// The name of each `Deployment::new` of a test file, with its line. `None` for a name that isn't a
+/// string literal.
+#[derive(Default)]
+struct Deployments(Vec<(Option<String>, usize)>);
+
+impl Visit<'_> for Deployments {
+    fn visit_expr_call(&mut self, call: &syn::ExprCall) {
+        if let syn::Expr::Path(callee) = &*call.func {
+            let segments: Vec<String> = callee
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if segments.ends_with(&["Deployment".to_owned(), "new".to_owned()]) {
+                let name = match call.args.first() {
+                    Some(syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(name),
+                        ..
+                    })) => Some(name.value()),
+                    _ => None,
+                };
+                self.0.push((name, call.span().start().line));
+            }
+        }
+        visit::visit_expr_call(self, call);
     }
 }
 
@@ -889,7 +1190,7 @@ impl Visit<'_> for Functions {
     }
 
     fn visit_item_fn(&mut self, item: &syn::ItemFn) {
-        self.enter(item.sig.ident.to_string());
+        self.enter(item.sig.ident.to_string(), item.sig.asyncness.is_some());
         visit::visit_item_fn(self, item);
         self.leave();
     }
@@ -901,28 +1202,50 @@ impl Visit<'_> for Functions {
             Some(of_type) => format!("{of_type}::{name}"),
             None => name,
         };
-        self.enter(name);
+        self.enter(name, item.sig.asyncness.is_some());
         visit::visit_impl_item_fn(self, item);
         self.leave();
     }
 
     fn visit_local(&mut self, local: &syn::Local) {
         visit::visit_local(self, local);
-        if let (syn::Pat::Ident(variable), Some(init), Some(locals)) =
-            (&local.pat, &local.init, self.locals.last())
-        {
-            let call = awaited(&init.expr, locals);
+        if let (syn::Pat::Ident(variable), Some(init)) = (&local.pat, &local.init) {
+            let calls = self.calls();
+            let held = Held {
+                call: calls.awaited(&init.expr),
+                future: calls.future(&init.expr).is_some(),
+            };
             if let Some(locals) = self.locals.last_mut() {
-                locals.insert(variable.ident.to_string(), call);
+                locals.insert(variable.ident.to_string(), held);
             }
         }
     }
 
     fn visit_expr_await(&mut self, expr: &syn::ExprAwait) {
-        if let (Some(function), Some(locals)) = (self.within.last(), self.locals.last()) {
-            let call = awaited(&expr.base, locals);
-            self.found.entry(function.clone()).or_default().push(call);
+        if let Some(function) = self.within.last() {
+            let call = self.calls().awaited(&expr.base);
+            let found = self.found.entry(function.clone()).or_default();
+            found.awaits.push(call);
         }
         visit::visit_expr_await(self, expr);
+    }
+
+    fn visit_expr_call(&mut self, call: &syn::ExprCall) {
+        if let (syn::Expr::Path(callee), Some(function)) = (&*call.func, self.within.last()) {
+            let mut path: Vec<String> = callee
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if let (Some(first), Some(of_type)) = (path.first_mut(), &self.of_type)
+                && first == "Self"
+            {
+                first.clone_from(of_type);
+            }
+            let found = self.found.entry(function.clone()).or_default();
+            found.paths.push(path);
+        }
+        visit::visit_expr_call(self, call);
     }
 }

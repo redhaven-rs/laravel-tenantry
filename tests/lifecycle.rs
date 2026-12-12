@@ -25,6 +25,56 @@ use stateright::{Checker, Expectation, Model, Property};
 
 const PROCESSES: usize = 2;
 
+/// The `async fn`s of src/ that the functions of the model call, and that the model has no step
+/// of their own for, each with why. `tests/architecture.rs` fails on a call of any other `async fn`
+/// of src/ that no doc of the model names. A new lock, for one, is a step of the model.
+#[expect(dead_code, reason = "tests/architecture.rs reads it")]
+const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
+    (
+        "database::copy",
+        "Reads the name of the central database in a test alone. The model is of production.",
+    ),
+    (
+        "database::drop_database",
+        "The `Drop` step, inside the locks of the database.",
+    ),
+    (
+        "database::found",
+        "One read of whether the server has the database, in the step that calls it.",
+    ),
+    (
+        "database::has_each_migration",
+        "The `Migrated` step, inside the locks of the database.",
+    ),
+    (
+        "database::lock_file",
+        "On SQLite, the lock of the database: the `LockDatabase` step.",
+    ),
+    (
+        "database::statement",
+        "One SQL statement, in the step that calls it.",
+    ),
+    (
+        "registry::delete_files",
+        "Deletes the tenant's files, which the model doesn't keep.",
+    ),
+    ("registry::find", "The read of the row: the `Known` step."),
+    (
+        "tenant::announce",
+        "Dispatches an event. `TenantEntered` is the `Enter` step, and the `Listen` step waits for \
+         its listener.",
+    ),
+    (
+        "tenant::central",
+        "Turns off the guard, then awaits its work alone. `AWAITS` has the work, as \
+         `central(free)`.",
+    ),
+    (
+        "tenant::enter",
+        "Enters the scope, then awaits its work alone. `AWAITS` has the work, as `enter(async)`.",
+    ),
+];
+
 /// The calls that each function of the model awaits, in the order of its code. Another task can
 /// run at each `.await`, so the steps of the model follow them. `tests/architecture.rs` reads the
 /// same list from src/, and fails when the code changes. Then change the model first, and this
@@ -44,7 +94,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "first",
             "drop_database",
             "then",
-            "in_one_process",
+            "in_one_process(with_the_lock_of_0_1)",
         ],
     ),
     (
@@ -68,7 +118,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "check",
             "create",
             "with_the_lock_of_0_1",
-            "one_at_a_time",
+            "one_at_a_time(within(in_one_process))",
             "close",
         ],
     ),
@@ -94,12 +144,12 @@ const AWAITS: &[(&str, &[&str])] = &[
             "register",
             "has_each_migration",
             "then",
-            "in_one_process",
+            "in_one_process(with_the_lock_of_0_1)",
         ],
     ),
     (
         "registry::Create::run",
-        &["one_at_a_time", "write", "dispatch"],
+        &["one_at_a_time(build)", "write", "dispatch"],
     ),
     (
         "registry::build",
@@ -112,7 +162,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "known",
             "delete_files",
             "central(remove)",
-            "destroy",
+            "destroy(set_down)",
             "dispatch",
         ],
     ),
@@ -128,7 +178,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &["known", "register", "async", "within"],
     ),
     ("registry::set_down", &["central(update)"]),
-    ("registry::up", &["known", "when_migrated"]),
+    ("registry::up", &["known", "when_migrated(set_down)"]),
     (
         "registry::write",
         &[
