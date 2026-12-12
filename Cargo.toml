@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/guard"]
-default-members = [".", "crates/guard"]
+members = ["crates/database-url", "crates/guard", "crates/host"]
+default-members = [".", "crates/database-url", "crates/guard", "crates/host"]
 
 [workspace.package]
 version = "0.2.0"
@@ -29,7 +29,9 @@ categories = ["web-programming", "database"]
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+laravel-tenantry-database-url = { version = "0.2.0", path = "crates/database-url" }
 laravel-tenantry-guard = { version = "0.2.0", path = "crates/guard" }
+laravel-tenantry-host = { version = "0.2.0", path = "crates/host" }
 # The framework has no public API that runs migrations on a chosen connection, so
 # `src/database.rs` uses this crate's migrator. `laravel-rust` pins the same version.
 form_urlencoded = "1"
@@ -40,9 +42,9 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
-# without one, so a build of this crate alone selects one here. Publish the guard crate first:
-# `cargo publish -p laravel-tenantry-guard`, then `cargo publish -p laravel-tenantry --features
-# database-sqlite`.
+# without one, so a build of this crate alone selects one here. Publish the crates of `crates/`
+# first: `cargo publish -p laravel-tenantry-database-url -p laravel-tenantry-guard -p
+# laravel-tenantry-host`, then `cargo publish -p laravel-tenantry --features database-sqlite`.
 [features]
 database-mysql = ["laravel-rust/database-mysql"]
 database-postgres = ["laravel-rust/database-postgres"]

@@ -2244,7 +2244,9 @@ dependencies = [
  "form_urlencoded",
  "laravel-rust",
  "laravel-rust-database",
+ "laravel-tenantry-database-url",
  "laravel-tenantry-guard",
+ "laravel-tenantry-host",
  "proc-macro2",
  "proptest",
  "serde",
@@ -2256,11 +2258,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-tenantry-database-url"
+version = "0.2.0"
+
+[[package]]
 name = "laravel-tenantry-guard"
 version = "0.2.0"
 dependencies = [
  "proptest",
  "sqlparser",
+]
+
+[[package]]
+name = "laravel-tenantry-host"
+version = "0.2.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
