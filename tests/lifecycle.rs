@@ -13,6 +13,11 @@
 //!
 //! Most scenarios have one tenant. A second tenant is there for a listener of `TenantEntered`
 //! that migrates it, while its own migrate in the other process waits for the first tenant.
+//!
+//! A `deploy!` scenario has a process of version 0.1 beside a process of this version, as a
+//! rolling deploy has. On PostgreSQL, 0.1 takes its lock inside the tenant's database, and this
+//! version takes another one outside it. On MySQL and MariaDB, both versions take the same lock.
+//! So a `deploy!` scenario is of PostgreSQL, the server with two locks.
 
 use std::collections::BTreeSet;
 
@@ -62,12 +67,26 @@ const AWAITS: &[(&str, &[&str])] = &[
             "register",
             "check",
             "create",
-            "migrate",
+            "with_the_lock_of_0_1",
             "one_at_a_time",
             "close",
         ],
     ),
     ("database::register", &["copy"]),
+    (
+        "database::with_the_lock_of_0_1",
+        &[
+            "work",
+            "found",
+            "close",
+            "work",
+            "async",
+            "begin",
+            "statement",
+            "work",
+            "close",
+        ],
+    ),
     (
         "database::when_migrated",
         &[
@@ -157,6 +176,12 @@ enum Op {
     Down,
     /// `registry::up`, which `tenants:up` also runs.
     Up,
+    /// A create of version 0.1. It checks that the ID has no row, creates the database, takes the
+    /// lock of 0.1 in it, and migrates. It writes the row last. It has no lock outside the database.
+    OldCreate,
+    /// A migrate of version 0.1. It checks that the tenant has a row, then migrates as `OldCreate`
+    /// does.
+    OldMigrate,
 }
 
 /// The step that a task takes next.
@@ -179,6 +204,9 @@ enum Step {
     Listen,
     /// `database::in_one_process`: waits for the lock of the database.
     LockDatabase,
+    /// `database::with_the_lock_of_0_1`: when the database exists, waits for the lock that version
+    /// 0.1 takes in it. A task of 0.1 takes the same lock, and fails when the database is gone.
+    LockOf01,
     /// `registry::prepare`: inside the lock, the tenant must still have a row.
     Recheck,
     /// `database::create`: creates the database when the server doesn't have it.
@@ -238,6 +266,8 @@ struct Tenant {
     database: Database,
     /// The task that holds the lock of the database.
     database_lock: Option<usize>,
+    /// The task that holds the lock that version 0.1 takes inside the database.
+    lock_of_0_1: Option<usize>,
     /// For each process, whether it has the tenant's connection.
     registered: [bool; PROCESSES],
     /// A migration ran on a database that already had it.
@@ -264,6 +294,10 @@ impl State {
                 holder.is_none() || holder == task.caller
             }
             Step::LockDatabase => self.tenants[task.tenant].database_lock.is_none(),
+            Step::LockOf01 => {
+                let tenant = &self.tenants[task.tenant];
+                tenant.database == Database::Absent || tenant.lock_of_0_1.is_none()
+            }
             Step::Listen => task
                 .listener
                 .is_some_and(|listener| self.tasks[listener].is_finished()),
@@ -285,6 +319,9 @@ impl State {
         if self.tenants[tenant].database_lock == Some(index) {
             self.tenants[tenant].database_lock = None;
         }
+        if self.tenants[tenant].lock_of_0_1 == Some(index) {
+            self.tenants[tenant].lock_of_0_1 = None;
+        }
         self.tasks[index].step = Step::Done { ok };
     }
 
@@ -301,6 +338,9 @@ impl State {
             for tenant in &mut self.tenants {
                 if tenant.database_lock == Some(index) {
                     tenant.database_lock = None;
+                }
+                if tenant.lock_of_0_1 == Some(index) {
+                    tenant.lock_of_0_1 = None;
                 }
             }
         }
@@ -391,6 +431,14 @@ impl Lifecycle {
         }
     }
 
+    /// The step before `then`, inside the lock of the database. SQLite has no lock of 0.1.
+    fn locked(&self, then: Step) -> Step {
+        match self.driver {
+            Driver::Sqlite => then,
+            Driver::Server => Step::LockOf01,
+        }
+    }
+
     fn tenants(&self) -> usize {
         let tenants = self.tasks.iter().flat_map(|work| {
             let migrated = work.listener_migrates;
@@ -422,8 +470,9 @@ impl Model for Lifecycle {
                 work.tenant,
                 match work.op {
                     Op::Create => Step::Lock,
+                    Op::OldCreate => Step::Free,
                     Op::Run => Step::Start,
-                    Op::Migrate | Op::Delete | Op::Down | Op::Up => Step::Known,
+                    Op::Migrate | Op::OldMigrate | Op::Delete | Op::Down | Op::Up => Step::Known,
                 },
             ));
             if let Some(tenant) = work.listener_migrates {
@@ -455,6 +504,7 @@ impl Model for Lifecycle {
                         down: false,
                         database,
                         database_lock: None,
+                        lock_of_0_1: None,
                         registered: std::array::from_fn(|process| {
                             bits >> (tenant * PROCESSES + process) & 1 == 1
                         }),
@@ -521,17 +571,21 @@ impl Model for Lifecycle {
             Step::Free => {
                 tenant.registered[process] = true;
                 tenant.deleted = false;
-                next = task.entered();
+                next = match op {
+                    Op::OldCreate => Step::CreateDatabase,
+                    _ => task.entered(),
+                };
             }
             Step::Known if !tenant.row && op != Op::Run => state.finish(index, false),
             Step::Known => {
                 next = match op {
                     Op::Delete | Op::Up => Step::LockDatabase,
                     Op::Migrate => Step::Lock,
+                    Op::OldMigrate => Step::CreateDatabase,
                     Op::Down => Step::SetDown,
                     _ => Step::Work,
                 };
-                if matches!(op, Op::Migrate | Op::Run | Op::Create) {
+                if matches!(op, Op::Migrate | Op::OldMigrate | Op::Run | Op::Create) {
                     tenant.registered[process] |= tenant.row;
                 }
                 if op == Op::Delete {
@@ -549,16 +603,30 @@ impl Model for Lifecycle {
                 tenant.database_lock = Some(index);
                 next = match op {
                     Op::Migrate => Step::Recheck,
+                    Op::Delete => self.locked(Step::Down),
+                    Op::Up => self.locked(Step::Migrated),
+                    _ => self.build(),
+                };
+            }
+            Step::LockOf01 if tenant.database == Database::Absent => match op {
+                Op::OldCreate | Op::OldMigrate => state.finish(index, false),
+                Op::Delete => next = Step::Down,
+                Op::Up => next = Step::Migrated,
+                _ => next = Step::ReadMigrations,
+            },
+            Step::LockOf01 => {
+                tenant.lock_of_0_1 = Some(index);
+                next = match op {
                     Op::Delete => Step::Down,
                     Op::Up => Step::Migrated,
-                    _ => self.build(),
+                    _ => Step::ReadMigrations,
                 };
             }
             Step::Recheck if !tenant.row => state.finish(index, false),
             Step::Recheck => next = self.build(),
             Step::CreateDatabase => {
                 tenant.database = tenant.database.max(Database::Empty);
-                next = Step::ReadMigrations;
+                next = Step::LockOf01;
             }
             Step::ReadMigrations => {
                 if tenant.database == Database::Absent && self.driver == Driver::Server {
@@ -583,8 +651,9 @@ impl Model for Lifecycle {
                         tenant.database = Database::Migrated;
                     }
                     tenant.database_lock = None;
+                    tenant.lock_of_0_1 = None;
                     match op {
-                        Op::Create => next = Step::Write,
+                        Op::Create | Op::OldCreate => next = Step::Write,
                         _ => state.finish(index, true),
                     }
                 }
@@ -699,10 +768,6 @@ fn check(driver: Driver, exists: bool, tasks: &[Work]) {
 
 /// Checks that the model breaks the property `fault`, and keeps each other one. A fault of the
 /// code that a later change fixes.
-#[expect(
-    dead_code,
-    reason = "the model knows no fault now; a fault that it finds goes in a `fault!` scenario"
-)]
 fn check_fault(driver: Driver, exists: bool, tasks: &[Work], fault: &str) {
     let model = Lifecycle {
         driver,
@@ -800,3 +865,39 @@ scenario!(
 scenario!(a_down_and_an_up_while_the_tenant_migrates, exists: true, [(0, Op::Down), (1, Op::Migrate), (0, Op::Up)]);
 scenario!(an_up_while_the_tenant_is_created, exists: false, [(0, Op::Create), (1, Op::Up)]);
 scenario!(an_up_while_the_tenant_is_deleted, exists: true, [(0, Op::Delete), (1, Op::Up)]);
+
+/// A scenario of a rolling deploy, on PostgreSQL. The tasks of version 0.1 are `OldCreate` and
+/// `OldMigrate`, in a process of their own. A scenario with `$fault` breaks that property: a fault
+/// of 0.1 that this version can't fix.
+macro_rules! deploy {
+    ($name:ident, exists: $exists:expr, $tasks:expr) => {
+        #[test]
+        fn $name() {
+            check(Driver::Server, $exists, &$tasks.map(Work::from));
+        }
+    };
+    ($name:ident, exists: $exists:expr, $tasks:expr, $fault:literal) => {
+        #[test]
+        fn $name() {
+            check_fault(Driver::Server, $exists, &$tasks.map(Work::from), $fault);
+        }
+    };
+}
+
+deploy!(a_create_and_a_create_of_0_1_of_one_id, exists: false, [(0, Op::Create), (1, Op::OldCreate)]);
+deploy!(
+    a_migrate_of_0_1_while_the_tenant_migrates_and_goes_up,
+    exists: true,
+    [(0, Op::Migrate), (0, Op::Up), (1, Op::OldMigrate)]
+);
+deploy!(
+    a_create_of_0_1_while_the_tenant_is_deleted_and_created,
+    exists: true,
+    [(0, Op::Delete), (0, Op::Create), (1, Op::OldCreate)]
+);
+deploy!(
+    a_migrate_of_0_1_after_a_delete_builds_the_database_again,
+    exists: true,
+    [(0, Op::Delete), (1, Op::OldMigrate)],
+    "a deleted tenant keeps no database"
+);

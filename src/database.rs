@@ -104,6 +104,38 @@ async fn in_one_process<T>(
     done
 }
 
+async fn with_the_lock_of_0_1<T>(
+    connection: &AnyConnection,
+    work: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    if connection.driver() != Driver::Postgres {
+        return work.await;
+    }
+    if let Some((server, database)) = server(connection)? {
+        let found = found(&server, &database).await;
+        server.close().await;
+        if !found? {
+            return work.await;
+        }
+    }
+    let mut session = connection.configuration().clone();
+    session.max_connections = 1;
+    let session = db::manager().connect(session)?;
+    let done = async {
+        let mut held = session.begin().await?;
+        let in_the_database_until_the_transaction_ends =
+            "SELECT pg_advisory_xact_lock(8387231245791425145)";
+        let lock = held.query(in_the_database_until_the_transaction_ends);
+        lock.statement().await?;
+
+        work.await
+    }
+    .await;
+    session.close().await;
+
+    done
+}
+
 async fn lock_file(connection: &AnyConnection) -> laravel::Result<Option<std::fs::File>> {
     let database = connection
         .query(SQLITE_FILE_OR_EMPTY_IN_MEMORY)
@@ -286,7 +318,8 @@ pub(crate) async fn prepare(
         if let Some(connection) = &commits_in_a_test_too {
             create(connection).await?;
         }
-        migrator.migrate(|_| {}).await
+        let migrated = with_the_lock_of_0_1(&migrator.connection, migrator.migrate(|_| {}));
+        Box::pin(migrated).await
     };
     let row = Arc::new(tenant.clone());
     let entered = tenant::within(tenant.id.clone(), Some(row), || {
@@ -364,6 +397,7 @@ pub(crate) async fn destroy<T>(
         drop_database(&connection).await?;
         then.await
     };
+    let dropped = Box::pin(with_the_lock_of_0_1(&connection, dropped));
     in_one_process(unlocked, &connection, dropped).await
 }
 
@@ -387,6 +421,7 @@ pub(crate) async fn when_migrated<T>(
         }
         then.await
     };
+    let checked = Box::pin(with_the_lock_of_0_1(&connection, checked));
     in_one_process(unlocked, &connection, checked).await
 }
 
