@@ -21,7 +21,7 @@ const LAYERS: [&str; 8] = [
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
-const SURFACES: [(&str, &[&str], &str); 5] = [
+const SURFACES: [(&str, &[&str], &str); 7] = [
     (
         "sqlparser",
         &[],
@@ -32,6 +32,16 @@ const SURFACES: [(&str, &[&str], &str); 5] = [
         "laravel_tenantry_guard",
         &["guard"],
         "`src/guard.rs` is the one way in to the guard crate. Add what you need there.",
+    ),
+    (
+        "laravel_tenantry_host",
+        &["host"],
+        "`src/host.rs` is the one way in to the host crate. Use `crate::host`.",
+    ),
+    (
+        "laravel_tenantry_database_url",
+        &["database"],
+        "Only `src/database.rs` builds the URLs of databases. Add what you need there.",
     ),
     (
         "laravel_database",
@@ -209,21 +219,55 @@ fn the_lifecycle_model_names_functions_that_src_has() {
 }
 
 #[test]
-fn the_guard_crate_has_the_lints_of_the_library() {
-    let lints = |file: &str| {
-        let text = fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
-            .unwrap_or_else(|_| panic!("{file} is readable"));
+fn each_crate_has_the_lints_of_the_library() {
+    let lints = |text: &str| {
         let start = text.find("#![warn(").expect("the lints of the library");
         let end = start + text[start..].find(")]").expect("the end of the lints");
         text[start..end].to_owned()
     };
+    let library = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
+        .expect("src/lib.rs is readable");
+    let differ: Vec<_> = crates()
+        .into_iter()
+        .filter(|krate| lints(&krate.lib) != lints(&library))
+        .map(|krate| format!("crates/{}/src/lib.rs", krate.folder))
+        .collect();
 
-    assert_eq!(
-        lints("crates/guard/src/lib.rs"),
-        lints("src/lib.rs"),
-        "\nThe lints at the top of crates/guard/src/lib.rs differ from those of src/lib.rs. Give \
-         both library crates the same list.\n"
+    assert!(
+        differ.is_empty(),
+        "\nThe lints at the top of {} differ from those of src/lib.rs. Give each library crate \
+         the same list.\n",
+        differ.join(", "),
     );
+}
+
+#[test]
+fn the_crates_of_crates_keep_the_framework_out() {
+    let mut broken = Vec::new();
+    for krate in crates() {
+        let surface = krate.name.replace('-', "_");
+        if !SURFACES.iter().any(|(name, ..)| *name == surface) {
+            broken.push(format!(
+                "crates/{} has no owner. Add `{surface}` to `SURFACES` in tests/architecture.rs, \
+                 with the one module of src/ that uses it.",
+                krate.folder,
+            ));
+        }
+        for dependency in krate
+            .dependencies
+            .iter()
+            .filter(|name| name.starts_with("laravel"))
+        {
+            broken.push(format!(
+                "crates/{}/Cargo.toml depends on `{dependency}`. A crate of crates/ knows nothing \
+                 of tenants or of the framework. Pass it what it needs from src/, or move the \
+                 code that needs `{dependency}` to src/.",
+                krate.folder,
+            ));
+        }
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
 fn layer(module: &str) -> usize {
@@ -307,14 +351,70 @@ fn files() -> Vec<(String, String)> {
 
 /// Each file of the library crates, as `src/tenant.rs`, with its text.
 fn library_files() -> Vec<(String, String)> {
-    let guard = "crates/guard/src/lib.rs";
-    let text = fs::read_to_string(format!("{}/{guard}", env!("CARGO_MANIFEST_DIR")))
-        .expect("crates/guard/src/lib.rs is readable");
+    let crates = crates()
+        .into_iter()
+        .map(|krate| (format!("crates/{}/src/lib.rs", krate.folder), krate.lib));
     files()
         .into_iter()
         .map(|(module, text)| (format!("src/{module}.rs"), text))
-        .chain([(guard.to_owned(), text)])
+        .chain(crates)
         .collect()
+}
+
+/// A crate of `crates/`.
+struct Crate {
+    folder: String,
+    name: String,
+    /// The names in the `[dependencies]` table of its `Cargo.toml`.
+    dependencies: Vec<String>,
+    lib: String,
+}
+
+/// Each crate of `crates/`. Its code is in `src/lib.rs` alone.
+fn crates() -> Vec<Crate> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/crates");
+    let mut crates = Vec::new();
+    for entry in fs::read_dir(root).expect("crates/ is readable") {
+        let path = entry.expect("crates/ is readable").path();
+        let folder = path
+            .file_name()
+            .expect("a folder")
+            .to_string_lossy()
+            .into_owned();
+        let manifest = fs::read_to_string(path.join("Cargo.toml"))
+            .unwrap_or_else(|_| panic!("crates/{folder}/Cargo.toml is readable"));
+        let sources: Vec<_> = fs::read_dir(path.join("src"))
+            .unwrap_or_else(|_| panic!("crates/{folder}/src is readable"))
+            .map(|entry| entry.expect("a file").file_name())
+            .collect();
+        assert_eq!(
+            sources,
+            ["lib.rs"],
+            "crates/{folder}/src has more files than lib.rs. The rules of tests/architecture.rs \
+             read lib.rs alone. Keep the crate in one file, or teach `crates()` to read the others."
+        );
+        let lib = fs::read_to_string(path.join("src/lib.rs")).expect("lib.rs is readable");
+        let name = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("name = \""))
+            .and_then(|name| name.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("crates/{folder}/Cargo.toml has a name"))
+            .to_owned();
+        let dependencies = manifest
+            .split("\n[")
+            .find_map(|table| table.strip_prefix("dependencies]"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim().to_owned()))
+            .collect();
+        crates.push(Crate {
+            folder,
+            name,
+            dependencies,
+            lib,
+        });
+    }
+    crates
 }
 
 /// Each `//` comment of the library crates, as `src/tenant.rs:12`. A doc comment doesn't count,

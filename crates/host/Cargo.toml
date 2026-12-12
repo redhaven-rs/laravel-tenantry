@@ -1,0 +1,19 @@
+[package]
+name = "laravel-tenantry-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The hosts of laravel-tenantry: the host of a request, and the domains that serve tenants or the application."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "multi-tenancy", "tenant", "domain", "host"]
+categories = ["web-programming"]
+
+# Only the standard library. The compiler keeps tenants and the framework out of this crate.
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

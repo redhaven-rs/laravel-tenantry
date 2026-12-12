@@ -42,8 +42,8 @@ else
   export CARGO_TARGET_DIR="$PWD/target/mutants-build"
 fi
 
-# Both crates get mutants. The tests of both run on each one: the database tests of
-# `laravel-tenantry` check the guard crate too.
+# Each crate gets mutants. The tests of all of them run on each one: the database tests of
+# `laravel-tenantry` check the crates of `crates/` too.
 workspace=(--workspace --test-workspace true)
 
 # cargo-mutants drops the caught mutants before it divides the rest into shards. Then each

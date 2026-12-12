@@ -1,0 +1,16 @@
+[package]
+name = "laravel-tenantry-database-url"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The database URLs of laravel-tenantry: the URL of a tenant's database, from the URL of another."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "multi-tenancy", "tenant", "database", "url"]
+categories = ["database"]
+
+# Only the standard library. The compiler keeps tenants and the framework out of this crate.
+[dependencies]
+
+[lints]
+workspace = true
