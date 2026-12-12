@@ -9,9 +9,10 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 9] = [
+const LAYERS: [&str; 10] = [
     "tenant",
     "model",
+    "binding",
     "host",
     "guard",
     "database",
@@ -22,7 +23,7 @@ const LAYERS: [&str; 9] = [
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
-const SURFACES: [(&str, &[&str], &str); 8] = [
+const SURFACES: [(&str, &[&str], &str); 10] = [
     (
         "sqlparser",
         &[],
@@ -65,6 +66,18 @@ const SURFACES: [(&str, &[&str], &str); 8] = [
         &["identify", "impersonation"],
         "Requests are read in `src/identify.rs`. Give the code what it needs from the request, \
          such as the tenant's ID, not the request.",
+    ),
+    (
+        "laravel::routing",
+        &["binding"],
+        "Route model binding lives in `src/binding.rs`. Find a tenant model for a route there, \
+         through `TenantModel::ours`.",
+    ),
+    (
+        "laravel::axum",
+        &["binding"],
+        "Only `src/binding.rs` implements an extractor. Read the rest of a request through \
+         `laravel::http` in `src/identify.rs`.",
     ),
 ];
 
