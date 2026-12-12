@@ -10,7 +10,7 @@ Each rule of this crate is a check, and each failure names its fix:
 - The top of `src/lib.rs`: the lints for the library alone.
 - `crates/`: code that needs nothing of tenants or of the framework, so the compiler keeps them out. `crates/guard` is the SQL check, `crates/host` the hosts of requests, and `crates/database-url` the URLs of tenant databases. One module of `src/` is the way in to each.
 - `tests/architecture.rs`: which module uses which, and which modules use each framework surface and each crate of `crates/`. The library crates have no `//` comments, and no doc lines on items that aren't `pub`.
-- `tests/lifecycle.rs`: a Stateright model of one tenant's create, work, migrate, and delete in two processes. A change to the `.await`s or the locks of those functions changes the model too.
+- `tests/lifecycle.rs`: a Stateright model of one tenant's create, work, migrate, down, up, and delete in two processes, with a crash at any step. Its `AWAITS` lists the `.await`s of each function that it models, and `tests/architecture.rs` fails when src/ differs. Then change the model's steps first, and `AWAITS` after them.
 - `cargo semver-checks --only-explicit-features --features database-sqlite`: CI compares the public API with the version on crates.io. A break needs a new minor version in `Cargo.toml`.
 - `scripts/mutants-in-diff`: CI runs it on each pull request, on each database. A missed mutant is a changed line that no test checks. Run `scripts/mutants-in-diff --last` to see them on SQLite before you push.
 
