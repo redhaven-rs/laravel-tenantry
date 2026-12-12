@@ -7,7 +7,8 @@
 //!   [`TenantryServiceProvider::tenant_table`], and filter queries with [`scope`]. A query on a
 //!   tenant table that doesn't filter on its `tenant_id` fails before it reaches the database.
 //!   A [`TenantTable`] gives the column another name. A [`TenantModel`] gives its table, sets
-//!   its tenant on create, and has the query of the current tenant.
+//!   its tenant on create, and has the query of the current tenant. A handler takes [`Ours`]
+//!   for a tenant model that a route parameter names.
 //! - **A database for each tenant.** Describe the databases with
 //!   [`TenantryServiceProvider::tenant_database`]. In [`run`], the tenant's database is the
 //!   default connection, and [`migrate`] builds it.
@@ -33,6 +34,7 @@
     clippy::unwrap_used
 )]
 
+mod binding;
 mod commands;
 mod database;
 mod guard;
@@ -54,6 +56,7 @@ use laravel::db::{DatabaseManager, Migrations};
 use laravel::errors::Status;
 use laravel::foundation::ServiceProvider;
 
+pub use self::binding::Ours;
 use self::database::Database;
 use self::guard::Guard;
 pub use self::guard::TenantTable;

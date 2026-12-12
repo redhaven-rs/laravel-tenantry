@@ -25,7 +25,7 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 | GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closed: `#[laravel_tenantry::tenant_model]` writes the hook. |
 | GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. The `Unscoped` error names a query built before `run`. A query built in one tenant and run in another stays. |
 | GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Done: the filter is `filter = Project::scope()`, and `#[laravel_tenantry::tenant_model]` checks it when the application compiles. The relationships of other models stay with the guard. |
-| GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
+| GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closed for route model binding: a handler takes `Ours<Project>`. `find`, `fresh`, and `refresh` go through `ours()`. A model in a job, `{project:slug}`, and `scope_bindings` stay. |
 | GAP-27 | `central(..)` around each database assertion in a test. | Stays. Closed by decision. |
 
 GAP-28 is closed. A `TenantTable` names the tenant column and the key column of one table.
@@ -72,12 +72,21 @@ Done for tenant models. A relationship of a tenant model to another tenant model
 
 ### GAP-26: the guard stops `find`, route model binding, and models in jobs
 
-- **Today.** `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job all read by `id` alone. The guard stops them. The application takes the ID and reads through `scope`.
-- **Why `#[model]` can't do it.** `#[model]` implements `RouteModel` and the `find` functions for each model, so neither Tenantry nor the application can change them.
-- **Plan for route model binding.** The handler takes `laravel_tenantry::Ours<Project>`. It implements the framework's public `RouteModel`, and finds the model through `Project::ours()`. A project of another tenant is a 404. It finds a model by its route key. `{project:slug}` and `scope_bindings` need the hidden `RouteModel::__find_in_route`, so `Ours` doesn't support them.
-- **Plan for `find`, `fresh`, and `refresh`.** The application calls `Project::ours().find(id)`. The guard still stops the framework's own functions.
+Done for route model binding. The application writes `ours()` in place of `find`, `fresh`, and `refresh`.
+
+- **Before.** `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job all read by `id` alone. The guard stops them. The application took the ID and read through `scope`.
+- **Why `#[model]` can't do it.** `#[model]` implements `RouteModel`, `FromRequestParts`, and the `find` functions for each model, so neither Tenantry nor the application can change them.
+- **What Tenantry has now.** `laravel_tenantry::Ours<Project>`, in `src/binding.rs`. A handler takes it in place of `Project`:
+  - It implements the framework's public `RouteModel`, with the parameter and the key of `Project`. Its `FromRequestParts` goes through the framework's `Bound`.
+  - It finds the project by its route key, through `Project::ours()`. A project of another tenant is a 404, and so is a key that names no project.
+  - In `central`, and outside a tenant, it fails with `Error::NoTenant`.
+  - It dereferences to the project. `into_inner` takes the project out.
+- **`find`, `fresh`, and `refresh`.** No new API. The application calls `Project::ours().find(id)` and `Project::ours().find_or_fail(id)`. The guard still stops the framework's own functions. The README's "The guard" says so.
+- **One find a request.** The framework finds each record of a request once, by its type and the route's parameters. `Ours<Project>` and `Project` are two types. So a `Project` in the same request doesn't get the record of `Ours`, and the guard still stops it. The tenant isn't part of the key: `Request::model` in `run` of another tenant gets the record of the request's tenant.
+- **Stays: `{project:slug}`.** It needs the hidden `RouteModel::__find_in_route`. Without it, the framework fails the request with a 500 that names the field.
+- **Stays: `scope_bindings`.** It needs the same hidden function. Without it, the framework doesn't pass the parameters before it, so `Ours` finds the project among the tenant's rows, not the parent's. A route with a parent takes `Project`. The framework finds it through the parent's relationship, whose `filter = Project::scope()` holds the tenant's condition. The parent can't be a tenant model, because the guard stops the read of the parent.
 - **Stays: a model in a job.** A worker reads a job's models before any code of the job runs, and it has no tenant then. That needs a hook around a job in the framework. It is the same limit as GAP-13. The job carries the model's ID.
-- **Done when.** A handler that takes `Ours<Project>` returns a 404 for a project of another tenant.
+- **Done when.** A handler that takes `Ours<Project>` returns a 404 for a project of another tenant. `tests/binding.rs` checks it.
 
 ### GAP-27: a database assertion needs `central`
 

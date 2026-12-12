@@ -373,13 +373,29 @@ The guard also passes an update or delete of one row by its `id`, because that i
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
-Some framework features read a tenant table without a `tenant_id` condition, so the guard stops them: `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Take the ID instead, and read the model through `ours`:
+Some framework features read a tenant table by `id` alone, so the guard stops them: `Project::find`, `find_or_fail`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Each has a way through `ours`:
+
+- In place of `Project::find(id)`, call `Project::ours().find(id)`. `find_or_fail` is the same.
+- In place of `fresh` and `refresh`, read the model again: `Project::ours().find(project.id)`.
+- A handler takes `laravel_tenantry::Ours<Project>` in place of `Project`.
+- A job carries the model's ID, and reads the model in `handle`. See "Queued jobs".
+
+`Ours` finds the project by its route key, among the projects of the request's tenant. A project of another tenant is a 404. `Ours` dereferences to the project, and `into_inner` takes it out:
 
 ```rust
-pub async fn show(Params(id): Params<i64>) -> laravel::Result<Json<Project>> {
-    Ok(Json(Project::ours().find_or_fail(id).await?))
+use laravel_tenantry::Ours;
+
+// GET /projects/{project}
+pub async fn show(project: Ours<Project>) -> Json<Project> {
+    Json(project.into_inner())
 }
 ```
+
+In `central`, `Ours` fails with `Error::NoTenant`. So put `require_tenant` on its routes.
+
+`Ours` finds a model by its own parameter alone. A parameter that names a field, as `{project:slug}` does, fails the request. With `scope_bindings`, `Ours` doesn't check the parameter before it.
+
+On such routes, take `Project` under a parent that isn't a tenant model, as in `/users/{user}/projects/{project:slug}`. The framework finds the project through `User::projects`, and that relationship's `filter = Project::scope()` holds the tenant's condition. Without that filter, or without a parent, the guard stops the read.
 
 ## A database for each tenant
 
