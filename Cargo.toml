@@ -31,6 +31,18 @@ license.workspace = true
 repository.workspace = true
 keywords = ["laravel", "multi-tenancy", "tenancy", "tenant", "saas"]
 categories = ["web-programming", "database"]
+# The tools of this repository. A user of the crate needs none of them.
+exclude = [
+  ".cargo/",
+  ".claude/",
+  ".config/",
+  ".github/",
+  "scripts/",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "CONTRIBUTING.md",
+  "clippy.toml",
+]
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
