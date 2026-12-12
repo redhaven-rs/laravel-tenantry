@@ -9,8 +9,9 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 8] = [
+const LAYERS: [&str; 9] = [
     "tenant",
+    "model",
     "host",
     "guard",
     "database",
@@ -21,7 +22,7 @@ const LAYERS: [&str; 8] = [
 ];
 
 /// The framework's surfaces, and the only modules that use each one.
-const SURFACES: [(&str, &[&str], &str); 7] = [
+const SURFACES: [(&str, &[&str], &str); 8] = [
     (
         "sqlparser",
         &[],
@@ -37,6 +38,11 @@ const SURFACES: [(&str, &[&str], &str); 7] = [
         "laravel_tenantry_host",
         &["host"],
         "`src/host.rs` is the one way in to the host crate. Use `crate::host`.",
+    ),
+    (
+        "laravel_tenantry_macros",
+        &["model"],
+        "`src/model.rs` is the one way in to the macros crate. Re-export what you need there.",
     ),
     (
         "laravel_tenantry_database_url",

@@ -34,14 +34,14 @@ Application::configure()
             TenantryServiceProvider::new()
                 .identify(by::domain())                 // find the tenant of each request
                 .tenant_database(tenant_migrations())   // a database for each tenant
-                .tenant_table("projects"),              // a shared table with a `tenant_id`
+                .tenant_model::<Project>(),             // a shared table with a `tenant_id`
         );
     })
 ```
 
 With `identify` or `tenant_database`, Tenantry adds the `tenants` and `domains` tables to the application's migrations. Run `laravel migrate` once.
 
-An application that calls only `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
+An application that calls only `tenant_model` or `tenant_table` gets no tables, no middleware, and no commands. It names the tenant itself, with `run`.
 
 ## Running work as a tenant
 
@@ -252,9 +252,31 @@ A token works once, for 60 seconds, and only on the tenant that it was made for.
 
 ## One database
 
-Give each tenant table a `tenant_id` column, and name the table with `tenant_table`. The `tenants` table itself isn't a tenant table.
+Give each tenant table a `tenant_id` column. Put `#[laravel_tenantry::tenant_model]` above the `#[model]` of its model:
 
-A table can name its own tenant column and its own key column. The key column is the field that the model marks with `#[key]`:
+```rust
+use laravel::model::model;
+
+#[laravel_tenantry::tenant_model]
+#[model]
+pub struct Project {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub name: String,
+}
+```
+
+Name the model with `tenant_model`. Its table becomes a tenant table, with the model's tenant column and key. The `tenants` table itself isn't a tenant table.
+
+```rust
+use laravel_tenantry::TenantryServiceProvider;
+
+TenantryServiceProvider::new().tenant_model::<Project>();
+```
+
+A model can name its own tenant column with `#[laravel_tenantry::tenant_model(column = team_id)]`. Its key column is the field that the model marks with `#[key]`.
+
+A table without a tenant model takes `tenant_table`, with the same names:
 
 ```rust
 use laravel_tenantry::{TenantTable, TenantryServiceProvider};
@@ -268,46 +290,48 @@ The rest of this section uses `tenant_id` and `id`. For such a table, read them 
 
 ### Queries
 
-`laravel_tenantry::scope` returns a condition that matches the rows of the current tenant. Put it behind a function on the model:
+`Project::ours()` is the model's query, with the condition of the current tenant. It comes from the trait `laravel_tenantry::TenantModel`, so `use` it:
 
 ```rust
-impl Project {
-    /// The projects of the tenant that the current work runs as.
-    pub fn ours() -> Builder<Project> {
-        Project::query().filter(laravel_tenantry::scope(Project::tenant_id))
-    }
-}
+use laravel_tenantry::TenantModel;
 
 let projects = Project::ours().order_by(Project::id).get().await?;
 let project = Project::ours().find_or_fail(id).await?;
 ```
 
-In `central`, `scope` matches every row. Outside both `run` and `central`, it matches no row.
+`Project::scope()` is the condition alone, for another query. `laravel_tenantry::scope(Project::tenant_id)` is the same condition, for a model that isn't a tenant model.
 
-`scope` reads the tenant when you call it. `run` calls its closure inside the tenant, so build the query in the closure:
+In `central`, the condition matches every row. Outside both `run` and `central`, it matches no row.
+
+`ours` and `scope` read the tenant when you call them. `run` calls its closure inside the tenant, so build the query in the closure:
 
 ```rust
 run(&tenant.id, || Project::ours().get()).await?;
 
-// This query was built before `run`, so `scope` saw no tenant, and the query fails.
+// This query was built before `run`, so `ours` saw no tenant, and the query fails.
 let query = Project::ours();
 run(&tenant.id, || query.get()).await?;
 ```
 
 ### Relationships
 
-A relationship to a tenant table takes the same condition as its `filter`:
+A relationship to a tenant model takes the same condition as its `filter`:
 
 ```rust
-#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]
+#[has_many(filter = Project::scope())]
 pub projects: HasMany<Project>,
 ```
 
 ### New models
 
-A `creating` hook gives a new model its tenant, so no handler has to. A `tenant_id` in the request's input can't override it.
+`#[laravel_tenantry::tenant_model]` gives the model a `creating` hook that sets `tenant_id` to the current tenant's ID, so no handler has to. A `tenant_id` in the request's input can't override it. In `central`, and outside a tenant, the create fails with `Error::NoTenant`.
+
+The attribute adds `hooks` to `#[model]`. So `create!` checks the model's other columns when it runs, not when it compiles.
+
+A model with `#[model(hooks)]` keeps its own `impl Hooks`. Mark it with `#[laravel_tenantry::hooks]`, which sets `tenant_id` first in `creating`. Without the mark, the model doesn't compile.
 
 ```rust
+#[laravel_tenantry::tenant_model]
 #[model(hooks)]
 pub struct Project {
     pub id: i64,
@@ -315,10 +339,10 @@ pub struct Project {
     pub name: String,
 }
 
+#[laravel_tenantry::hooks]
 impl Hooks for Project {
     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
-        project.set(Project::tenant_id, laravel_tenantry::id()?);
-
+        // `tenant_id` is set here.
         Ok(())
     }
 }
@@ -332,7 +356,7 @@ The guard also passes an update or delete of one row by its `id`, because that i
 
 MySQL returns no inserted row, so there the framework reads a new model back by its `id`. The guard passes that read: a read of one row by its `id`, from the place in your code that inserted into the table.
 
-Some framework features read a tenant table without a `tenant_id` condition, so the guard stops them: `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Take the ID instead, and read the model through `scope`:
+Some framework features read a tenant table without a `tenant_id` condition, so the guard stops them: `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job. Take the ID instead, and read the model through `ours`:
 
 ```rust
 pub async fn show(Params(id): Params<i64>) -> laravel::Result<Json<Project>> {
@@ -582,7 +606,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through SQLx directly.
-- One-database mode still needs a hook, a filter, and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry will write, and which parts stay yours.
+- One-database mode still needs a filter and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry will write, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before the framework records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 

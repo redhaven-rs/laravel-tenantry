@@ -3,7 +3,7 @@ name: Release
 # Publishes each crate of the workspace to crates.io when a tag such as `v0.2.0` is pushed. The tag
 # names a commit of main, and the version in `Cargo.toml`. Only an admin can push such a tag: the
 # ruleset "Release tags" stops the others. The secret `CARGO_REGISTRY_TOKEN` of the environment
-# `release` holds a crates.io token that may publish the four crates. Only a `v*` tag can use that
+# `release` holds a crates.io token that may publish the five crates. Only a `v*` tag can use that
 # environment, so a workflow on a branch can't read the token.
 on:
   push:
