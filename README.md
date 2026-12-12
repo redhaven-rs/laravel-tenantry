@@ -582,7 +582,7 @@ One test waits up to 130 seconds for an unused connection to close. It runs only
 - An update or delete by `id` alone passes the guard. Read the model through `scope` first.
 - On MySQL, the guard knows the read of a new model only by its place in your code: the line and column of the insert.
 - The guard doesn't see queries that you send through SQLx directly.
-- One-database mode still needs a hook, a filter, and a `central` wrapper by hand. [`ROADMAP.md`](ROADMAP.md) says what changes when the framework has model-wide scopes.
+- One-database mode still needs a hook, a filter, and a `central` wrapper by hand. The framework has no model-wide scopes, so each query names its condition. [`ROADMAP.md`](ROADMAP.md) says which parts Tenantry will write, and which parts stay yours.
 - A deleted tenant's values in a shared cache store or in Redis stay until they expire. See the framework limits.
 - MySQL and MariaDB commit each schema statement on its own. When a tenant migration stops after it made a table, and before the framework records the migration, each later run fails with "Table already exists". A `create` without `.id` drops that database, so call `create` again. With `.id`, drop the tenant's database first. For a tenant with data, remove what the migration made, and run `tenants:migrate` again. PostgreSQL and SQLite undo the whole migration.
 
@@ -607,5 +607,6 @@ Tenantry can't close these gaps. Each one needs a change in the framework.
 | A `refresh_database` that works with MariaDB's `innodb_snapshot_isolation`, which is on from MariaDB 11.6.2. MariaDB stops the delete in the framework's `refreshed_database` table with error 1020. | Some tests fail when the application boots. Turn the setting off on the test server: `SET GLOBAL innodb_snapshot_isolation = OFF`. |
 | The name of a test's copy of the database. | Tenantry asks the database for its name, with one query for each tenant in each test. |
 | A host of `None` for a `Host` header that isn't a host. `Request::host` gives `localhost` then. | Such a request equals a request for `localhost`. Keep `localhost` a central domain, or give it to no tenant. |
+| The bound values of a builder query in the statement hook. `QueryInfo` shows a value only when the query binds it with `bind_visible`. | The guard can't tell which tenant a condition names. A query built in one tenant and run in another reads the rows of the first tenant. |
 | A `--path` for `make:migration`. | Move a new tenant migration into the tenant folder by hand. |
 | A public migrator, seeder registry, and statement hook. | Tenantry uses `laravel-rust-database`'s `Migrator`, the hidden seeder registry, and `DatabaseManager::before_executing`. A framework release can change them. |

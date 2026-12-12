@@ -1,88 +1,81 @@
 # Roadmap: one-database mode
 
-This file records the gaps in one-database mode that are still open, so that the work can start when the framework is ready. The gap numbers are from the test application's report, `TENANTRY_GAPS.md`.
+This file records the gaps in one-database mode that are still open, and the order in which Tenantry closes them. The gap numbers are from the test application's report, `TENANTRY_GAPS.md`.
 
 In one-database mode, tenant rows share tables and carry a `tenant_id`. The application names those tables with `tenant_table`. Today the application writes four things by hand for each tenant model. The guard in `src/guard.rs` stops a statement that forgets one of them, but it can't write them.
 
-## What the framework must add
+## The framework has no model-wide scopes
 
-**Model-wide scopes.** A model declares a filter that the framework adds to every query of that model. A proposal for the framework looks like this:
+This plan doesn't wait for a framework change. The framework added model-wide scopes and removed them on the same day, on purpose:
 
-```rust
-#[model(scope)]
-pub struct Project {
-    pub id: i64,
-    pub tenant_id: i64,
-    pub name: String,
-}
+- `cb2912c1` (2026-11-03) added `Hooks::global_scope` and `Builder::without_global_scope`.
+- `a187d3ce` (2026-11-03) removed them. Its message says that a scope such as `Document::for_team(&team)`, called in each query that needs it, covers tenancy and keeps the filter visible.
+- laravel/rust-framework#570 added them back. It was closed without a merge on 2026-12-08.
 
-impl Scope for Project {
-    fn scope(query: Builder<Self>) -> Builder<Self> {
-        query.filter(Project::tenant_id.eq(current_tenant_id()))
-    }
-}
-```
+So the framework's answer to tenancy is a condition in each query. Tenantry's `scope` is that condition. Three rules follow:
 
-Almost every model query starts in `__query::<M>()` of `laravel-rust-database`. `query`, `all`, `find`, `find_or_fail`, `find_many`, `first_where`, the relationship queries, the eager loads, and `destroy` all pass through it. So one filter there covers them all.
-
-Two questions are open in that proposal, and both matter to Tenantry:
-
-1. **How does central code turn the scope off?** Tenantry needs `central` to do it.
-2. **What happens when the scope has no value?** A query outside both `run` and `central` has no tenant. `__query` returns a builder, not a `Result`. The scope must be able to fail when the query runs.
+1. Tenantry writes what the application repeats, but the condition stays where the query is built.
+2. Tenantry uses the framework's public API. A design that needs a hidden item, such as `__query::<M>()`, says why.
+3. The guard stays the backstop for each condition that the application still writes.
 
 ## The gaps
 
-| Gap | What the application writes today | Needs |
+| Gap | What the application writes today | Tenantry's part |
 | --- | --- | --- |
-| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Framework |
-| GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Framework |
-| GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Framework |
-| GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Framework |
-| GAP-27 | `central(..)` around each database assertion in a test. | Not decided |
+| GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closes it. |
+| GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. |
+| GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Makes it smaller, and checks it when the application compiles. |
+| GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
+| GAP-27 | `central(..)` around each database assertion in a test. | Stays. |
 
 GAP-28 is closed. A `TenantTable` names the tenant column and the key column of one table.
 
 ### GAP-23: a hook on each model sets `tenant_id`
 
 - **Today.** Each tenant model has `impl Hooks` with a `creating` function that calls `laravel_tenantry::id()`. A model without it fails at insert, because the guard stops an insert without a `tenant_id`.
-- **Why Tenantry can't close it.** A model has one `impl Hooks`, and the application owns it. A package can't add a second one.
-- **Needs.** A scope that also gives a new model its default value, or hooks that a package can add to a model.
-- **Plan.** One marker on the model, such as `#[model(scope)]` with `impl Scope` from a Tenantry macro. It gives the model the filter and the `tenant_id` of a new row.
+- **Why the application can't share a hook.** A model has one `impl Hooks`, and the application owns it. The framework has no `Creating` event: its model events come after the write.
+- **Plan.** A new crate, `crates/macros`, gives the attribute `#[laravel_tenantry::tenant_model]`. It goes above `#[model]`:
+  - It implements the trait `laravel_tenantry::TenantModel`, which names the tenant column. `column = team_id` names another column.
+  - A model without `#[model(hooks)]` gets an `impl Hooks` whose `creating` sets the tenant column.
+  - A model with `#[model(hooks)]` keeps its own `impl Hooks`. The application marks it with `#[laravel_tenantry::hooks]`, which sets the tenant column first in `creating`. Without that mark, the model doesn't compile, and the error names the mark.
+  - `TenantryServiceProvider::tenant_model::<Project>()` registers the tenant table from the model: its table, its tenant column, and its key.
 - **Done when.** `create!(Project { name: "Delta" })` inside `run(2, ..)` saves `tenant_id` 2, and the model has no hook of its own.
 
 ### GAP-24: a query built outside `run` has no tenant
 
-- **Today.** `scope` reads the tenant when the application calls it. `run` takes a closure, so the usual query is built inside the tenant. A query that is built in one place and awaited in another still gets the tenant of the first place.
-- **Related limit.** The guard reads the SQL, not the bound values. It can't see that a query carries another tenant's ID.
-- **Needs.** A scope that the framework applies when the query runs, not when it is built. This is open question 2 above.
-- **Plan.** Tenantry's scope reads the tenant at that time. `scope` stays for `db::table` queries, which model scopes don't cover.
-- **Done when.** `let query = Project::query(); run(2, || query.get())` returns the projects of tenant 2.
+- **Today.** `scope` reads the tenant when the application calls it. `run` takes a closure, so the usual query is built inside the tenant. A query built before `run` fails with `Error::Unscoped`. A query built in one tenant and run in another reads the rows of the first tenant.
+- **Why Tenantry can't see the second case.** The framework's statement hook gets the SQL of a builder query, but not its bound values. `QueryInfo` shows a value only when the query binds it with `bind_visible`. So the guard proves that a statement has a `tenant_id` condition, not which tenant it names.
+- **Plan.** `TenantModel` gives `Project::ours()`, the query of the current tenant. Each call reads the tenant again, so a query made in the closure of `run` is correct. The `Unscoped` error says that a query built before `run` is one cause.
+- **Not planned.** A query type of Tenantry's that reads the tenant when it runs. It must copy each method of `Builder` that runs a query, and follow each framework change to them.
+- **Done when.** The `Unscoped` error of a query built before `run` says to build it in the closure.
 
 ### GAP-25: each relationship names the filter
 
-- **Today.** `#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stops a relationship without it.
-- **Needs.** Model-wide scopes. Relationship queries and eager loads pass through `__query`.
-- **Plan.** Remove the `filter` from the README. The related model's scope does the work.
-- **Done when.** `User::query().with(User::projects)` inside `run(2, ..)` loads only the projects of tenant 2, with a plain `#[has_many]`.
+- **Today.** `#[has_many(filter = laravel_tenantry::scope(Project::tenant_id))]` on each relationship to a tenant table. The guard stops a relationship without it, when the relationship's query runs.
+- **Why the filter stays.** The framework removed model-wide scopes so that a filter shows where the query is built. A relationship's `filter` is that place.
+- **Plan.** `TenantModel` gives `Project::scope()`, so the filter is `filter = Project::scope()`. On a model with `#[laravel_tenantry::tenant_model]`, the attribute checks each relationship. A relationship to a tenant model without `filter = Project::scope()` doesn't compile, and the error names the filter.
+- **Stays.** A model that isn't a tenant model doesn't carry the attribute. The guard still checks its relationships when they run.
+- **Done when.** A tenant model with a `#[has_many]` to another tenant model and no filter doesn't compile, and the error names `filter = Project::scope()`.
 
 ### GAP-26: the guard stops `find`, route model binding, and models in jobs
 
 - **Today.** `Project::find`, `fresh`, `refresh`, route model binding of a tenant model, and a tenant model stored in a job all read by `id` alone. The guard stops them. The application takes the ID and reads through `scope`.
-- **Needs.** Model-wide scopes for the first four. They pass through `query`, so they get the `tenant_id` condition, and the guard lets them pass.
-- **Also needs, for a model in a job.** A worker reads a job's models before any code of the job runs, and it has no tenant then. That needs a hook around a job in the framework. It is the same limit as GAP-13.
-- **Plan.** Remove the paragraph about these features from the README. Keep the guard as it is: it still checks `db::table` and raw queries.
-- **Done when.** A handler that takes `project: Project` returns a 404 for a project of another tenant.
+- **Why `#[model]` can't do it.** `#[model]` implements `RouteModel` and the `find` functions for each model, so neither Tenantry nor the application can change them.
+- **Plan for route model binding.** The handler takes `laravel_tenantry::Ours<Project>`. It implements the framework's public `RouteModel`, and finds the model through `Project::ours()`. A project of another tenant is a 404. It finds a model by its route key. `{project:slug}` and `scope_bindings` need the hidden `RouteModel::__find_in_route`, so `Ours` doesn't support them.
+- **Plan for `find`, `fresh`, and `refresh`.** The application calls `Project::ours().find(id)`. The guard still stops the framework's own functions.
+- **Stays: a model in a job.** A worker reads a job's models before any code of the job runs, and it has no tenant then. That needs a hook around a job in the framework. It is the same limit as GAP-13. The job carries the model's ID.
+- **Done when.** A handler that takes `Ours<Project>` returns a 404 for a project of another tenant.
 
 ### GAP-27: a database assertion needs `central`
 
 - **Today.** `app.assert_database_count("projects", 1)` reads the table with no tenant, so the guard stops it. The test wraps it in `central(..)`.
-- **Why scopes don't close it.** The assertions use table queries, not model queries. A model scope doesn't reach them.
-- **Options.** (a) Keep the wrapper. It is one call, and it says that the count spans tenants. (b) Tenantry adds test helpers that take a tenant. (c) The framework lets a test mark its own assertions, and the guard skips them.
-- **Plan.** Decide after model-wide scopes exist. Option (a) costs nothing.
+- **Why it stays.** The framework's assertions read the whole table, with no condition. No tenant can make them pass the guard.
+- **Decision.** Keep the wrapper. It is one call, and it says that the count spans tenants. The guard's error already names `central`.
 
 ## Order of work
 
-1. GAP-25 and GAP-26 (without jobs), as soon as model-wide scopes exist. They need no answer to the two open questions beyond `central`.
-2. GAP-23 and GAP-24, when the scope can set a default and can read its value when the query runs.
-3. GAP-26 for jobs, with GAP-13.
-4. GAP-27, last.
+1. GAP-23: `TenantModel`, `crates/macros`, `#[laravel_tenantry::tenant_model]`, `#[laravel_tenantry::hooks]`, and `tenant_model::<M>()`. The later steps use `ours()` and `scope()` from it.
+2. GAP-26: `Ours<M>` for route model binding, and `ours()` in the README in place of `find`, `fresh`, and `refresh`.
+3. GAP-25: the check of relationships in `#[laravel_tenantry::tenant_model]`.
+4. GAP-24: the text of the `Unscoped` error, and the README.
+5. GAP-27 needs no work. GAP-26 for jobs stays with GAP-13 in the framework limits of the README.
