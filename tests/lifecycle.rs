@@ -28,21 +28,15 @@ const PROCESSES: usize = 2;
 const AWAITS: &[(&str, &[&str])] = &[
     (
         "database::create",
-        &[
-            "async",
-            "statement",
-            "select_as",
-            "exists",
-            "statement",
-            "exists",
-            "close",
-        ],
+        &["async", "statement", "found", "statement", "found", "close"],
     ),
     (
         "database::destroy",
         &[
+            "first",
             "then",
             "register",
+            "first",
             "drop_database",
             "then",
             "in_one_process",
@@ -75,6 +69,16 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     ("database::register", &["copy"]),
     (
+        "database::when_migrated",
+        &[
+            "then",
+            "register",
+            "has_each_migration",
+            "then",
+            "in_one_process",
+        ],
+    ),
+    (
         "registry::Create::run",
         &["one_at_a_time", "write", "dispatch"],
     ),
@@ -87,14 +91,13 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::delete",
         &[
             "known",
-            "down",
             "delete_files",
             "central(remove)",
-            "destroy",
+            "destroyed",
             "dispatch",
         ],
     ),
-    ("registry::down", &["set_down"]),
+    ("registry::down", &["known", "set_down"]),
     ("registry::free", &["exists", "value"]),
     ("registry::known", &["find"]),
     ("registry::migrate", &["known", "prepare"]),
@@ -105,8 +108,8 @@ const AWAITS: &[(&str, &[&str])] = &[
         "registry::run_as",
         &["known", "register", "registered", "within"],
     ),
-    ("registry::set_down", &["known", "central(update)"]),
-    ("registry::up", &["set_down"]),
+    ("registry::set_down", &["central(update)"]),
+    ("registry::up", &["known", "when_migrated"]),
     (
         "registry::write",
         &[
@@ -166,7 +169,8 @@ enum Step {
     Lock,
     /// `registry::free`: the ID must have no row. Then `database::register`.
     Free,
-    /// `registry::known`: the tenant must have a row. Then `database::register`.
+    /// `registry::known`: the tenant must have a row. Then `database::register`. A delete's
+    /// `database::destroy` then forgets the process's connection.
     Known,
     /// `tenant::within` in `database::prepare`: dispatches `TenantEntered`, whose listener starts
     /// its migrate.
@@ -189,14 +193,18 @@ enum Step {
     Start,
     /// The work: a query on the tenant's tables.
     Work,
-    /// `registry::down`. Then `database::destroy` forgets the process's connection.
+    /// `registry::set_down` in `database::destroy`, inside the lock of the database: a delete
+    /// takes the tenant down. A row that another delete removed takes no write.
     Down,
     /// `database::destroy`: drops the database. On SQLite, it drops the tables.
     Drop,
     /// `registry::remove`: removes the row.
     Remove,
-    /// `registry::set_down`: after `registry::known`, writes `down` to the row. A row that a
-    /// delete removed takes no write.
+    /// `database::when_migrated`: inside the lock, an up reads the migrations that ran. A
+    /// database without each of them refuses the up.
+    Migrated,
+    /// `registry::set_down`: writes `down` to the row, after `registry::known` for a down, and
+    /// inside the lock for an up. A row that a delete removed takes no write.
     SetDown,
     Done {
         ok: bool,
@@ -518,13 +526,16 @@ impl Model for Lifecycle {
             Step::Known if !tenant.row && op != Op::Run => state.finish(index, false),
             Step::Known => {
                 next = match op {
-                    Op::Delete => Step::Down,
+                    Op::Delete | Op::Up => Step::LockDatabase,
                     Op::Migrate => Step::Lock,
-                    Op::Down | Op::Up => Step::SetDown,
+                    Op::Down => Step::SetDown,
                     _ => Step::Work,
                 };
                 if matches!(op, Op::Migrate | Op::Run | Op::Create) {
                     tenant.registered[process] |= tenant.row;
+                }
+                if op == Op::Delete {
+                    tenant.registered[process] = false;
                 }
             }
             Step::Enter => {
@@ -538,11 +549,12 @@ impl Model for Lifecycle {
                 tenant.database_lock = Some(index);
                 next = match op {
                     Op::Migrate => Step::Recheck,
-                    Op::Delete => Step::Drop,
+                    Op::Delete => Step::Down,
+                    Op::Up => Step::Migrated,
                     _ => self.build(),
                 };
             }
-            Step::Recheck | Step::Down if !tenant.row => state.finish(index, false),
+            Step::Recheck if !tenant.row => state.finish(index, false),
             Step::Recheck => next = self.build(),
             Step::CreateDatabase => {
                 tenant.database = tenant.database.max(Database::Empty);
@@ -594,9 +606,8 @@ impl Model for Lifecycle {
                 state.finish(index, ok);
             }
             Step::Down => {
-                tenant.down = true;
-                tenant.registered[process] = false;
-                next = Step::LockDatabase;
+                tenant.down |= tenant.row;
+                next = Step::Drop;
             }
             Step::Drop => {
                 tenant.database = tenant.database.min(self.dropped());
@@ -609,6 +620,8 @@ impl Model for Lifecycle {
                 tenant.deleted |= ok;
                 state.finish(index, ok);
             }
+            Step::Migrated if tenant.database != Database::Migrated => state.finish(index, false),
+            Step::Migrated => next = Step::SetDown,
             Step::SetDown => {
                 if tenant.row {
                     tenant.down = op == Op::Down;
@@ -686,6 +699,10 @@ fn check(driver: Driver, exists: bool, tasks: &[Work]) {
 
 /// Checks that the model breaks the property `fault`, and keeps each other one. A fault of the
 /// code that a later change fixes.
+#[expect(
+    dead_code,
+    reason = "the model knows no fault now; a fault that it finds goes in a `fault!` scenario"
+)]
 fn check_fault(driver: Driver, exists: bool, tasks: &[Work], fault: &str) {
     let model = Lifecycle {
         driver,
@@ -738,6 +755,10 @@ macro_rules! scenario {
 }
 
 /// A scenario whose tasks break the property `$fault`: a fault that the code still has.
+#[expect(
+    unused_macros,
+    reason = "the model knows no fault now; a fault that it finds goes in a `fault!` scenario"
+)]
 macro_rules! fault {
     ($name:ident, exists: $exists:expr, $tasks:expr, $fault:literal) => {
         mod $name {
@@ -778,12 +799,4 @@ scenario!(
 );
 scenario!(a_down_and_an_up_while_the_tenant_migrates, exists: true, [(0, Op::Down), (1, Op::Migrate), (0, Op::Up)]);
 scenario!(an_up_while_the_tenant_is_created, exists: false, [(0, Op::Create), (1, Op::Up)]);
-
-// `delete` takes the tenant down, drops its database, and removes its row last. An `up` between
-// the drop and the removal brings up a tenant without a database, and a crash then keeps it so.
-fault!(
-    an_up_while_the_tenant_is_deleted,
-    exists: true,
-    [(0, Op::Delete), (1, Op::Up)],
-    "a tenant that is up has its tables"
-);
+scenario!(an_up_while_the_tenant_is_deleted, exists: true, [(0, Op::Delete), (1, Op::Up)]);

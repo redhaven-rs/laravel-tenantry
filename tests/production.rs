@@ -1007,6 +1007,46 @@ async fn a_delete_that_loses_the_database_leaves_no_data_for_a_new_tenant() -> l
 }
 
 #[laravel::test]
+async fn an_up_after_a_delete_that_failed_after_its_drop_keeps_the_tenant_down()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("up_after_drop");
+    let test = async |_| {
+        let acme = tenant_id("acme");
+        tenants::create().id(&acme).await?;
+        // The central database goes away after the drop, so the rows of the tenant stay.
+        let away = Arc::new(AtomicBool::new(true));
+        db::manager().before_executing({
+            let away = Arc::clone(&away);
+            move |query| {
+                let removes = query
+                    .sql
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("DELETE");
+                if removes && away.load(Ordering::SeqCst) {
+                    return Err(laravel::Error::msg("the database is away"));
+                }
+                Ok(())
+            }
+        });
+
+        let deleted = tenants::delete(&acme).await;
+        away.store(false, Ordering::SeqCst);
+        assert!(deleted.is_err());
+        assert!(!deployment.left(&acme).await?);
+        assert!(tenants::find_or_fail(&acme).await?.down);
+
+        assert_stopped!(Error::Unmigrated { .. }, [tenants::up(&acme)]);
+        assert!(tenants::find_or_fail(&acme).await?.down);
+        tenants::delete(&acme).await?;
+        assert!(tenants::find(&acme).await?.is_none());
+        Ok(())
+    };
+
+    deployment.run(deployment.with_databases(), test).await
+}
+
+#[laravel::test]
 async fn an_add_domain_that_loses_the_database_leaves_the_domain_free() -> laravel::Result<()> {
     let deployment = Deployment::new("lost_domain");
     let test = async |_| {
