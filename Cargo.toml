@@ -9,6 +9,11 @@ rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/redhaven-rs/laravel-tenantry"
 
+# Line numbers, without the rest of the debug info. Each mutant relinks every test binary, and
+# this cuts a third of that time.
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

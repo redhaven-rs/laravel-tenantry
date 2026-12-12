@@ -51,37 +51,18 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        if: github.event_name == 'pull_request'
-        with:
-          tool: cargo-mutants,cargo-nextest
       - name: Checks, and the tests on SQLite
         run: scripts/check
-      - name: Mutants on SQLite
-        if: github.event_name == 'pull_request'
-        run: scripts/mutants-in-diff
       - name: PostgreSQL
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
-      - name: Mutants on PostgreSQL
-        if: github.event_name == 'pull_request'
-        run: scripts/mutants-in-diff
-        env:
-          TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
       - name: MySQL
         run: cargo test
-        env:
-          TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
-      - name: Mutants on MySQL
-        if: github.event_name == 'pull_request'
-        run: scripts/mutants-in-diff
         env:
           TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
       # The framework's `refresh_database` fails with this setting on, which is MariaDB's default.
@@ -91,8 +72,69 @@ jobs:
         run: cargo test
         env:
           TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry
+
+  # The mutants in the pull request's own lines, on each database. Each shard tests a quarter of
+  # them, so the four run at the same time.
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}/4
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: tenantry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: tenantry
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -psecret"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:11.7
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: tenantry
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - name: Mutants on SQLite
+        run: scripts/mutants-in-diff --shard "$SHARD"
+      - name: Mutants on PostgreSQL
+        run: scripts/mutants-in-diff --shard "$SHARD"
+        env:
+          TENANTRY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/tenantry
+      - name: Mutants on MySQL
+        run: scripts/mutants-in-diff --shard "$SHARD"
+        env:
+          TENANTRY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/tenantry
+      # The framework's `refresh_database` fails with this setting on, which is MariaDB's default.
+      - name: Turn off snapshot isolation on MariaDB
+        run: mysql -h 127.0.0.1 -P 3307 -uroot -psecret -e "SET GLOBAL innodb_snapshot_isolation = OFF"
       - name: Mutants on MariaDB
-        if: github.event_name == 'pull_request'
-        run: scripts/mutants-in-diff --last
+        run: scripts/mutants-in-diff --last --shard "$SHARD"
         env:
           TENANTRY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/tenantry
