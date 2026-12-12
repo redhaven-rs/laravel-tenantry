@@ -288,7 +288,7 @@ async fn build(tenant: &Tenant, connection: String, a_new_uuid: bool) -> laravel
         |error: &laravel::Error| matches!(error.downcast_ref(), Some(Error::TenantExists { .. }));
     match &built {
         Err(error) if !exists(error) => {
-            let dropped = database::destroy(unlocked, tenant, async { Ok(()) });
+            let dropped = database::destroy(unlocked, tenant, async { Ok(()) }, async { Ok(()) });
             if a_new_uuid && let Err(error) = dropped.await {
                 laravel::report(error);
             }
@@ -375,10 +375,11 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 /// Deletes the tenant with the ID `id`: its database, its directory on each disk, where
 /// [`path`](crate::path) puts its files, its domains, and its row.
 ///
-/// It takes the tenant [down](down) first, so no request writes to a tenant that loses its
-/// database. The row goes last, so no new tenant gets the ID while the database or a file stays.
-/// A [`migrate`] in any process waits for the drop and the row, so it doesn't build the database
-/// again. Then it dispatches [`TenantDeleted`].
+/// It takes the tenant [down](down) first, inside the lock on the tenant's database, so no request
+/// writes to a tenant that loses its database. The row goes last, so no new tenant gets the ID
+/// while the database or a file stays. A [`migrate`] or an [`up`] in any process waits for the
+/// drop and the row, so it doesn't build the database again, or bring up a tenant without one.
+/// Then it dispatches [`TenantDeleted`].
 ///
 /// In the `testing` environment, the database stays, because tests share it. The directory
 /// doesn't stay, so a test that deletes a tenant needs a `storage::fake` of each disk.
@@ -390,19 +391,20 @@ async fn remove(id: &TenantId) -> laravel::Result<bool> {
 ///
 /// Returns an error when the tenant doesn't exist, when the database can't be dropped, or when a
 /// disk can't delete the directory. The tenant stays then, down, and a second `delete` does the
-/// rest. It also returns the error of a listener that fails, and the tenant is gone then. A
-/// tenant migration that calls it gets [`Error::MigratesInMigration`], and the tenant stays up.
+/// rest. An [`up`] of the tenant then returns [`Error::Unmigrated`]. It also returns the error of
+/// a listener that fails, and the tenant is gone then. A tenant migration that calls it gets
+/// [`Error::MigratesInMigration`], and the tenant stays up.
 pub async fn delete(id: impl Into<TenantId>) -> laravel::Result<()> {
     let unlocked = database::Unlocked::here()?;
     let id = id.into();
     let tenant = known(id.clone()).await?;
 
-    down(&id).await?;
     let removed = async {
         delete_files(&id).await?;
         central(|| remove(&id)).await
     };
-    if !Box::pin(database::destroy(unlocked, &tenant, removed)).await? {
+    let destroyed = database::destroy(unlocked, &tenant, set_down(&id, true), removed);
+    if !Box::pin(destroyed).await? {
         return Err(Error::UnknownTenant { id: tenant.id }.into());
     }
     TenantDeleted { tenant }.dispatch().await
@@ -580,20 +582,33 @@ async fn updated(id: TenantId) -> laravel::Result<Tenant> {
 ///
 /// Returns an error when the tenant doesn't exist, or when the query fails.
 pub async fn down(id: impl Into<TenantId>) -> laravel::Result<()> {
-    set_down(id.into(), true).await
+    let id = id.into();
+    known(id.clone()).await?;
+    set_down(&id, true).await
 }
 
 /// Brings the tenant with the ID `id` back from [maintenance](down).
 ///
+/// With a [tenant database](crate::TenantryServiceProvider::tenant_database), it takes the lock on
+/// the tenant's database, so it waits for a [`delete`] or a [`migrate`] of the tenant in any
+/// process. Inside the lock, it brings the tenant up only when the database has each tenant
+/// migration.
+///
 /// # Errors
 ///
-/// Returns an error when the tenant doesn't exist, or when the query fails.
+/// Returns an error when the tenant doesn't exist, or when a query fails. It returns
+/// [`Error::Unmigrated`] when the tenant's database doesn't have each tenant migration, such as
+/// after a [`delete`] that failed after its drop. The tenant stays down then. A tenant migration
+/// that calls it gets [`Error::MigratesInMigration`].
 pub async fn up(id: impl Into<TenantId>) -> laravel::Result<()> {
-    set_down(id.into(), false).await
+    let unlocked = database::Unlocked::here()?;
+    let id = id.into();
+    let tenant = known(id.clone()).await?;
+
+    database::when_migrated(unlocked, &tenant, set_down(&id, false)).await
 }
 
-async fn set_down(id: TenantId, down: bool) -> laravel::Result<()> {
-    known(id.clone()).await?;
+async fn set_down(id: &TenantId, down: bool) -> laravel::Result<()> {
     central(|| {
         db::table("tenants")
             .filter(col("id").eq(id.as_str()))

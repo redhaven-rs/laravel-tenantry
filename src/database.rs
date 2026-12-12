@@ -311,20 +311,12 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
             return statement(&server, sql).await;
         }
 
-        let name = database.0.as_str();
-        let exists = async || {
-            let found = db::query!(
-                &server,
-                "SELECT datname::text FROM pg_database WHERE datname = {name}"
-            );
-            Ok::<_, laravel::Error>(!found.select_as::<String>().await?.is_empty())
-        };
-        if exists().await? {
+        if found(&server, &database).await? {
             return Ok(());
         }
         let sql = format!("CREATE DATABASE {quoted}");
         match statement(&server, sql).await {
-            Err(error) if !exists().await? => Err(error),
+            Err(error) if !found(&server, &database).await? => Err(error),
             _ => Ok(()),
         }
     }
@@ -334,12 +326,32 @@ async fn create(connection: &AnyConnection) -> laravel::Result<()> {
     created
 }
 
+async fn found(server: &AnyConnection, database: &DatabaseName) -> laravel::Result<bool> {
+    let name = database.0.as_str();
+    let found = if server.driver() == Driver::Postgres {
+        db::query!(
+            server,
+            "SELECT datname::text FROM pg_database WHERE datname = {name}"
+        )
+    } else {
+        db::query!(
+            server,
+            "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
+             WHERE schema_name = {name}"
+        )
+    };
+
+    Ok(!found.select_as::<String>().await?.is_empty())
+}
+
 pub(crate) async fn destroy<T>(
     unlocked: Unlocked,
     tenant: &Tenant,
+    first: impl Future<Output = laravel::Result<()>>,
     then: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
     if tenant::central_connection().is_none() {
+        first.await?;
         return then.await;
     }
     let name = register(tenant).await?;
@@ -348,10 +360,73 @@ pub(crate) async fn destroy<T>(
     manager.remove_connection(&name);
 
     let dropped = async {
+        first.await?;
         drop_database(&connection).await?;
         then.await
     };
     in_one_process(unlocked, &connection, dropped).await
+}
+
+pub(crate) async fn when_migrated<T>(
+    unlocked: Unlocked,
+    tenant: &Tenant,
+    then: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    if tenant::central_connection().is_none() {
+        return then.await;
+    }
+    let name = register(tenant).await?;
+    let connection = db::manager().connection(&name)?;
+
+    let checked = async {
+        if !has_each_migration(&connection).await? {
+            return Err(Error::Unmigrated {
+                id: tenant.id.clone(),
+            }
+            .into());
+        }
+        then.await
+    };
+    in_one_process(unlocked, &connection, checked).await
+}
+
+async fn has_each_migration(registered: &AnyConnection) -> laravel::Result<bool> {
+    let config = laravel::config();
+    let migrations = config
+        .get::<Tenancy>()
+        .and_then(|tenancy| tenancy.database.as_ref())
+        .map(|database| &database.migrations)
+        .ok_or(Error::NoTenantDatabase)?;
+    if let Some((server, database)) = server(registered)? {
+        let found = found(&server, &database).await;
+        server.close().await;
+        if !found? {
+            return Ok(false);
+        }
+    }
+
+    let the_connection_owns_an_sqlite_database = registered.driver() == Driver::Sqlite;
+    let reads_outside_a_test_transaction = if the_connection_owns_an_sqlite_database {
+        None
+    } else {
+        Some(db::manager().connect(registered.configuration().clone())?)
+    };
+    let migrator = Migrator {
+        connection: reads_outside_a_test_transaction
+            .clone()
+            .unwrap_or_else(|| registered.clone()),
+        migrations,
+    };
+    let ran = migrator.ran().await;
+    if let Some(connection) = reads_outside_a_test_transaction {
+        connection.close().await;
+    }
+    let ran = ran?;
+
+    Ok(migrations
+        .by_name()
+        .keys()
+        .all(|name| ran.iter().any(|ran| ran.name == *name)))
 }
 
 async fn drop_database(connection: &AnyConnection) -> laravel::Result<()> {

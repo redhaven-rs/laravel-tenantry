@@ -386,14 +386,25 @@ pub enum Error {
         "the application has no tenant database; call `TenantryServiceProvider::tenant_database`"
     )]
     NoTenantDatabase,
-    /// A tenant migration called [`migrate`], [`tenants::create`], or [`tenants::delete`]. The
-    /// migrations hold the lock on their tenant's database, and work that holds one tenant's lock
-    /// and waits for another could wait for a process that waits for it.
+    /// A tenant migration called [`migrate`], [`tenants::create`], [`tenants::delete`], or
+    /// [`tenants::up`]. The migrations hold the lock on their tenant's database, and work that
+    /// holds one tenant's lock and waits for another could wait for a process that waits for it.
     #[error(
-        "a tenant migration can't migrate, create, or delete a tenant, because the migrations hold the lock on \
-         their tenant's database; do that work after the migrations"
+        "a tenant migration can't migrate, create, delete, or bring up a tenant, because the migrations hold the \
+         lock on their tenant's database; do that work after the migrations"
     )]
     MigratesInMigration,
+    /// [`tenants::up`] found a tenant database without each tenant migration, such as the
+    /// database of a [delete](tenants::delete) that failed after its drop. The tenant stays down.
+    #[error(
+        "the tenant `{id}` stays down, because its database doesn't have each tenant migration; delete the \
+         tenant again, or migrate it with `tenants:migrate {id}`"
+    )]
+    #[status(409)]
+    Unmigrated {
+        /// The ID of the tenant that stays down.
+        id: TenantId,
+    },
     /// MySQL or MariaDB gave no lock on a tenant's database to migrate it or to drop it.
     #[error("another process held the lock on the tenant's migrations for a day")]
     MigrationLock,
