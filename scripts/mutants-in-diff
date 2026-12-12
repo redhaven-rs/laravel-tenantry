@@ -32,6 +32,17 @@ if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; 
   if [ -n "$diff" ]; then printf '%s\n' "$diff" >"$out/changed.diff"; else : >"$out/changed.diff"; fi
 fi
 
+# The databases whose runs the iteration holds, such as `SQLite` or `SQLite PostgreSQL`.
+case "${TENANTRY_TEST_DATABASE:-sqlite:}" in
+  postgres*) database=PostgreSQL ;;
+  mysql*) database=MySQL ;;
+  mariadb*) database=MariaDB ;;
+  *) database=SQLite ;;
+esac
+grep -qx "$database" "$out/databases" 2>/dev/null || echo "$database" >>"$out/databases"
+ran=$(paste -sd ' ' "$out/databases")
+not_ran=$(printf '%s\n' SQLite PostgreSQL MySQL MariaDB | grep -vxF -f "$out/databases" | paste -sd ' ' || true)
+
 # In CI, the tree is a throwaway copy. Elsewhere, cargo-mutants copies it first.
 in_place=()
 if [ -n "${CI:-}" ]; then
@@ -93,7 +104,11 @@ esac
 missed=$(printf '%s\n%s\n' "$missed_in_src" "$(missed | grep '^crates/' || true)" | sed '/^$/d')
 if [ -z "$missed" ] || [ "$last" = false ]; then exit 0; fi
 echo
-echo "No test, on any database, fails when these lines change as shown:"
+echo "No test on $ran fails when these lines change as shown:"
 printf '%s\n' "$missed"
-echo "Add a test that fails for each one."
+if [ -n "$not_ran" ]; then
+  echo "$not_ran didn't run. If a line runs only on one of them, run this script on it first, with"
+  echo "TENANTRY_TEST_DATABASE set to its URL, as .github/workflows/tests.yml does. Then run --last again."
+fi
+echo "Add a test that fails for each line that a database runs."
 exit 2

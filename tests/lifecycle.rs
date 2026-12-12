@@ -52,12 +52,12 @@ const AWAITS: &[(&str, &[&str])] = &[
         "database::in_one_process",
         &[
             "lock_file",
-            "work",
+            "scope",
             "async",
             "begin",
             "statement",
             "scalar",
-            "work",
+            "scope",
             "close",
         ],
     ),
@@ -80,7 +80,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "registry::build",
-        &["central(free)", "prepared", "write", "dropped"],
+        &["central(free)", "scope", "write", "destroy"],
     ),
     ("registry::create", &[]),
     (
@@ -103,7 +103,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("registry::run", &["run_as"]),
     (
         "registry::run_as",
-        &["known", "register", "registered", "within"],
+        &["known", "register", "async", "within"],
     ),
     ("registry::set_down", &["known", "central(update)"]),
     ("registry::up", &["set_down"]),
