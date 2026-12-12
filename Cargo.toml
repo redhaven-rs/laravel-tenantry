@@ -47,9 +47,8 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
-# without one, so a build of this crate alone selects one here. Publish the crates of `crates/`
-# first: `cargo publish -p laravel-tenantry-database-url -p laravel-tenantry-guard -p
-# laravel-tenantry-host`, then `cargo publish -p laravel-tenantry --features database-sqlite`.
+# without one, so a build of this crate alone selects one here. `.github/workflows/release.yml`
+# publishes the four crates on a tag such as `v0.2.0`.
 [features]
 database-mysql = ["laravel-rust/database-mysql"]
 database-postgres = ["laravel-rust/database-postgres"]
