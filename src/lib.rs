@@ -431,9 +431,11 @@ pub enum Error {
         location: &'static Location<'static>,
     },
     /// A read, update, or delete of a tenant table had no condition on its tenant column.
+    /// A query built before [`run`] has none, because [`scope`] reads the tenant when it is called.
     #[error(
-        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; build it inside \
-         `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
+        "the query at {location} uses the tenant table `{table}` without a `{column}` condition; `scope` reads \
+         the tenant when it is called, so a query built before `run` has none; build the query in the closure \
+         of `laravel_tenantry::run` with `laravel_tenantry::scope`, or run it in `laravel_tenantry::central`"
     )]
     Unscoped {
         /// The tenant table.

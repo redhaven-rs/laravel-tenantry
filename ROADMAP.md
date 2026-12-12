@@ -23,7 +23,7 @@ So the framework's answer to tenancy is a condition in each query. Tenantry's `s
 | Gap | What the application writes today | Tenantry's part |
 | --- | --- | --- |
 | GAP-23 | A `creating` hook on each tenant model that sets `tenant_id`. | Closes it. |
-| GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. |
+| GAP-24 | Each query is built inside `run`, because `scope` reads the tenant when it is called. | Makes it smaller. The `Unscoped` error names a query built before `run`. A query built in one tenant and run in another stays. |
 | GAP-25 | `filter = laravel_tenantry::scope(..)` on each relationship to a tenant table. | Makes it smaller, and checks it when the application compiles. |
 | GAP-26 | The ID in place of `find`, `fresh`, `refresh`, route model binding, and a tenant model in a job. | Closes route model binding. Makes `find`, `fresh`, and `refresh` smaller. A model in a job stays. |
 | GAP-27 | `central(..)` around each database assertion in a test. | Stays. |
@@ -45,7 +45,9 @@ GAP-28 is closed. A `TenantTable` names the tenant column and the key column of 
 
 - **Today.** `scope` reads the tenant when the application calls it. `run` takes a closure, so the usual query is built inside the tenant. A query built before `run` fails with `Error::Unscoped`. A query built in one tenant and run in another reads the rows of the first tenant.
 - **Why Tenantry can't see the second case.** The framework's statement hook gets the SQL of a builder query, but not its bound values. `QueryInfo` shows a value only when the query binds it with `bind_visible`. So the guard proves that a statement has a `tenant_id` condition, not which tenant it names.
-- **Plan.** `TenantModel` gives `Project::ours()`, the query of the current tenant. Each call reads the tenant again, so a query made in the closure of `run` is correct. The `Unscoped` error says that a query built before `run` is one cause.
+- **Done.** The `Unscoped` error says that a query built before `run` is one cause, and says to build the query in the closure of `run`. The README's "Queries" says the same.
+- **Plan.** `TenantModel` gives `Project::ours()`, the query of the current tenant. Each call reads the tenant again, so a query made in the closure of `run` is correct. It comes with GAP-23.
+- **Stays.** A query built in one tenant and run in another reads the rows of the first tenant. The guard can't see it, for the reason above. It is in the framework limits of the README.
 - **Not planned.** A query type of Tenantry's that reads the tenant when it runs. It must copy each method of `Builder` that runs a query, and follow each framework change to them.
 - **Done when.** The `Unscoped` error of a query built before `run` says to build it in the closure.
 
