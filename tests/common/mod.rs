@@ -5,7 +5,10 @@
     reason = "each test file uses a part of this module"
 )]
 
+use std::future::{IntoFuture, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
@@ -141,6 +144,23 @@ pub fn statements() -> Arc<Mutex<Vec<String>>> {
 /// The tenant's ID that `text` names. A test's IDs are valid, so it panics on one that isn't.
 pub fn tenant_id(text: impl AsRef<str>) -> TenantId {
     text.as_ref().parse().unwrap()
+}
+
+/// The message of the panic that `work` ends in, or `None` when it ends without one. The
+/// framework's database assertions panic when they fail.
+pub async fn panic_of(work: impl IntoFuture<Output = ()>) -> Option<String> {
+    let mut work = Box::pin(work.into_future());
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(Poll::Ready(())) => Poll::Ready(None),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(panic) => Poll::Ready(Some(match panic.downcast::<String>() {
+                Ok(message) => *message,
+                Err(panic) => format!("{:?}", panic.downcast_ref::<&str>()),
+            })),
+        },
+    )
+    .await
 }
 
 /// Asserts that each piece of work fails with the given [`laravel_tenantry::Error`].

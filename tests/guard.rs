@@ -1,11 +1,12 @@
 mod common;
 
-use common::{Project, User, assert_stopped, names, project, seed, statements};
+use common::{Project, User, assert_stopped, names, panic_of, project, seed, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::model::{create, model, row, update};
 use laravel::testing::prelude::*;
 use laravel_tenantry::{Error, TenantTable, TenantryServiceProvider, central, run, scope};
+use serde_json::json;
 
 fn tenant(id: i64) -> db::Condition {
     Project::tenant_id.eq(id)
@@ -227,6 +228,42 @@ async fn a_query_built_in_central_work_but_awaited_outside_it_is_stopped(
 
     let query = central(|| async { Project::query() }).await;
     assert_stopped!(Error::Outside { .. }, [query.get()]);
+    Ok(())
+}
+
+/// The framework's database assertions read the whole table, so they run in `central`.
+#[laravel::test(app = common::create)]
+async fn a_database_assertion_on_a_tenant_table_runs_in_central(
+    app: Application,
+) -> laravel::Result<()> {
+    seed().await?;
+    let assertions = || {
+        [
+            app.assert_database_count("projects", 3),
+            app.assert_database_has("projects", json!({ "tenant_id": 2, "name": "Gamma" })),
+            app.assert_database_missing("projects", json!({ "tenant_id": 1, "name": "Gamma" })),
+        ]
+    };
+
+    for assertion in assertions() {
+        assert_eq!(central(|| panic_of(assertion)).await, None);
+    }
+    for assertion in assertions() {
+        let stopped = panic_of(assertion).await.expect("the assertion passed");
+        assert!(
+            stopped.contains("no tenant is active")
+                && stopped.contains("`laravel_tenantry::central`"),
+            "{stopped}"
+        );
+    }
+    for assertion in assertions() {
+        let stopped = run(1, || panic_of(assertion)).await;
+        let stopped = stopped.expect("the assertion passed");
+        assert!(
+            stopped.contains("without a `tenant_id` condition"),
+            "{stopped}"
+        );
+    }
     Ok(())
 }
 

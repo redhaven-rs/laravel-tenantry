@@ -550,7 +550,7 @@ Point a database assertion at the tenant's connection, which is `tenant_` and th
 app.assert_database_count("notes", 1).connection("tenant_acme").await;
 ```
 
-With one database, the framework's assertions read a tenant table without a tenant, so run them in `central`:
+With one database, run a database assertion on a tenant table in `central`. The framework's assertions read the whole table, with no `tenant_id` condition. So the guard stops them outside `central`, and in `run` too. In `central`, the count spans tenants:
 
 ```rust
 central(|| app.assert_database_count("projects", 1)).await;
