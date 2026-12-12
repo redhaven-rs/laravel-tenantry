@@ -16,7 +16,7 @@ It needs `laravel-rust` 0.2. Its tests run on PostgreSQL, MySQL, MariaDB, and SQ
 ```toml
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres"] }
-laravel-tenantry = "0.1"
+laravel-tenantry = "0.2"
 ```
 
 Your application's `laravel-rust` selects the database driver: `database-postgres`, `database-mysql`, or `database-sqlite`. Tenantry uses that driver. Without one, the framework's database crate doesn't compile, and its errors don't name the cause.
