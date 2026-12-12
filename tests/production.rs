@@ -252,6 +252,19 @@ impl Deployment {
         Ok(held.then_some(Held::Session(postgres)))
     }
 
+    /// Locks the database of tenant `id` on PostgreSQL, as a process of version 0.1 that migrates
+    /// it does. 0.1 takes the lock inside the database. Returns `None` when other work holds it.
+    async fn hold_as_0_1(&self, id: &TenantId) -> laravel::Result<Option<Held>> {
+        let database = format!("{}{id}", self.prefix());
+        let mut database = ConnectionConfig::new(self.url(&database));
+        database.max_connections = 1;
+        let database = db::manager().connect(database)?;
+        let lock = "SELECT pg_try_advisory_lock(8387231245791425145)";
+        let held = database.query(lock).scalar::<bool>().await? == Some(true);
+
+        Ok(held.then_some(Held::Session(database)))
+    }
+
     /// Drops the database of tenant `id`, as a person does by hand.
     async fn drop_by_hand(&self, id: &TenantId) -> laravel::Result<()> {
         let server = self
@@ -643,28 +656,52 @@ async fn a_migrate_that_a_delete_overtakes_builds_no_database() -> laravel::Resu
     deployment.run(deployment.with_databases(), test).await
 }
 
+/// Creates acme, and checks that a `migrate` of it, then a `delete`, wait while `other_process`
+/// locks its database.
+async fn wait_while(
+    deployment: &Deployment,
+    other_process: impl AsyncFn(&TenantId) -> laravel::Result<Option<Held>>,
+) -> laravel::Result<()> {
+    let acme = tenant_id("acme");
+    tenants::create().id(acme.clone()).await?;
+    let waits = async |work: &mut (dyn Future<Output = laravel::Result<()>> + Unpin)| {
+        let held = other_process(&acme).await?.expect("no work holds acme");
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut *work).await;
+        assert!(early.is_err(), "the work didn't wait for the lock");
+        held.release().await;
+        work.await
+    };
+
+    waits(&mut Box::pin(async {
+        migrate(acme.clone()).await.map(|_| ())
+    }))
+    .await?;
+    waits(&mut Box::pin(tenants::delete(acme.clone()))).await?;
+    assert!(!deployment.left(&acme).await?);
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_migrate_and_a_delete_wait_for_another_process_that_holds_the_database()
 -> laravel::Result<()> {
     let deployment = Deployment::new("held");
-    let test = async |_| {
-        let acme = tenant_id("acme");
-        tenants::create().id(acme.clone()).await?;
-        let waits = async |work: &mut (dyn Future<Output = laravel::Result<()>> + Unpin)| {
-            let held = deployment.hold(&acme).await?.expect("no work holds acme");
-            let early = tokio::time::timeout(Duration::from_millis(500), &mut *work).await;
-            assert!(early.is_err(), "the work didn't wait for the lock");
-            held.release().await;
-            work.await
-        };
+    let test = async |_| wait_while(&deployment, async |id| deployment.hold(id).await).await;
 
-        waits(&mut Box::pin(async {
-            migrate(acme.clone()).await.map(|_| ())
-        }))
-        .await?;
-        waits(&mut Box::pin(tenants::delete(acme.clone()))).await?;
-        assert!(!deployment.left(&acme).await?);
-        Ok(())
+    deployment.run(deployment.with_databases(), test).await
+}
+
+/// During a rolling deploy, a process of version 0.1 can migrate the tenant. On PostgreSQL, its
+/// lock is inside the tenant's database, so this version takes that lock too.
+#[laravel::test]
+async fn a_migrate_and_a_delete_wait_for_a_process_of_0_1_that_holds_the_database()
+-> laravel::Result<()> {
+    let deployment = Deployment::new("old_version");
+    let test = async |_| {
+        // On MySQL and MariaDB, 0.1 takes the lock that this version takes.
+        if db::default_connection()?.driver() != Driver::Postgres {
+            return Ok(());
+        }
+        wait_while(&deployment, async |id| deployment.hold_as_0_1(id).await).await
     };
 
     deployment.run(deployment.with_databases(), test).await
