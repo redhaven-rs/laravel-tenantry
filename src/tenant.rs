@@ -20,7 +20,6 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) enum Scope {
-    /// The tenant, with its row when the code that entered the tenant had it.
     Tenant(TenantId, Option<Arc<Tenant>>),
     Central,
 }
@@ -167,8 +166,6 @@ impl TenantId {
         &self.0
     }
 
-    /// The ID as a number, when it is how that number is written. `scope` then compares a
-    /// numeric `tenant_id` column with a number.
     fn as_number(&self) -> Option<i64> {
         let number: i64 = self.0.parse().ok()?;
         (number.to_string() == *self.0).then_some(number)
@@ -229,7 +226,6 @@ impl From<&Self> for TenantId {
     }
 }
 
-/// An integer is digits with at most a `-` in front, so each one is a tenant's ID.
 macro_rules! from_integers {
     ($($integer:ty),*) => {$(
         impl From<$integer> for TenantId {
@@ -257,8 +253,6 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
-/// Runs `work` as the tenant with the ID `id`, on the connection to its database. `row` is the
-/// tenant's row, when the caller has it. The caller registers the connection first.
 pub(crate) async fn within<T, F, W>(id: TenantId, row: Option<Arc<Tenant>>, work: F) -> T
 where
     F: FnOnce() -> W,
@@ -285,13 +279,10 @@ where
     .await
 }
 
-/// The name of the connection to the database of tenant `id`. Returns `None` when tenants have no
-/// database of their own.
 pub(crate) fn connection(id: &TenantId) -> Option<String> {
     central_connection().map(|_| format!("tenant_{id}"))
 }
 
-/// The name of the application's own connection, when tenants have a database of their own.
 pub(crate) fn central_connection() -> Option<String> {
     let config = laravel::config();
     config.get::<Tenancy>()?.database.as_ref()?;
@@ -299,8 +290,6 @@ pub(crate) fn central_connection() -> Option<String> {
     Some(config.database.default.clone())
 }
 
-/// Dispatches [`TenantLeft`] for work that ends before its end: a panic, or a request that the
-/// client closes. Nothing can await in a drop, so the listeners run in a task of their own.
 struct Leaving(Option<TenantId>);
 
 impl Drop for Leaving {
@@ -332,8 +321,6 @@ impl Drop for Leaving {
     }
 }
 
-/// Dispatches `event`. A listener that fails is reported, and the tenant's work goes on. Work
-/// outside the application, such as a task from `tokio::spawn`, has no listeners.
 async fn announce<E: Send + Sync + 'static>(event: E) {
     if Context::current().is_none() {
         return;
@@ -358,7 +345,6 @@ where
     enter(Scope::Central, central_connection(), work).await
 }
 
-/// Runs `work` in `scope`, with `connection` as the default connection.
 async fn enter<T, F, W>(scope: Scope, connection: Option<String>, work: F) -> T
 where
     F: FnOnce() -> W,
@@ -436,7 +422,6 @@ pub fn path(path: impl AsRef<str>) -> String {
     }
 }
 
-/// The directory that holds the files of the tenant with the ID `id`, on each disk.
 pub(crate) fn directory(id: &TenantId) -> String {
     format!("tenants/{id}")
 }
@@ -506,7 +491,6 @@ pub fn id<T: FromStr>() -> laravel::Result<T> {
         .map_err(|_| Error::MismatchedId { id }.into())
 }
 
-/// The tenant that the current work runs as.
 pub(crate) fn current() -> Result<TenantId, Error> {
     match Scope::current() {
         Some(Scope::Tenant(id, _)) => Ok(id),

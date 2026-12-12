@@ -49,7 +49,6 @@ pub trait Resolver: Send + Sync + 'static {
 
 type Resolving<'a> = Pin<Box<dyn Future<Output = laravel::Result<Option<Tenant>>> + Send + 'a>>;
 
-/// A [`Resolver`] that the configuration can hold.
 pub(crate) trait Stored: Send + Sync {
     fn resolve<'a>(&'a self, request: &'a Request) -> Resolving<'a>;
 }
@@ -152,14 +151,12 @@ enum Source {
     RequestData,
 }
 
-/// What a request gives to find its tenant.
 enum Named {
     Id(String),
     Domain(Host),
 }
 
 impl By {
-    /// Whether `resolver` is from [`by`] and reads the host of the request.
     pub(crate) fn reads_host(resolver: &dyn Any) -> bool {
         let source = resolver.downcast_ref::<Self>().map(|by| &by.0);
 
@@ -206,8 +203,6 @@ impl Resolver for By {
     }
 }
 
-/// What `host` gives: nothing when it is a central domain, its first label when it is one level
-/// below a central domain and `subdomains` is set, and all of it when `domains` is set.
 fn of_host(host: &str, subdomains: bool, domains: bool) -> Result<Option<Named>, Error> {
     let host = Host::of_request(host);
     let central = host::central_domains();
@@ -235,8 +230,6 @@ fn query(request: &Request, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-/// Runs the request as the tenant that the first resolver finds. A request for which no resolver
-/// finds a tenant runs in [`central`]. A request for a tenant that is down gets a 503.
 #[middleware]
 pub(crate) async fn identify(request: Request, next: Next) -> laravel::Result<Response> {
     let config = laravel::config();
@@ -256,14 +249,8 @@ pub(crate) async fn identify(request: Request, next: Next) -> laravel::Result<Re
     Ok(central(|| next.run(request)).await)
 }
 
-/// The session key that holds the session's owner.
-const OWNER: &str = "_tenant";
+const SESSION_KEY_OF_THE_OWNER: &str = "_tenant";
 
-/// Keeps a session with the tenant that started it. A session that reaches another tenant, or
-/// the central application, starts again empty, so its user is a guest there.
-///
-/// Sessions in a tenant's own database are already apart. This check is for a store that the
-/// tenants share, such as Redis, a cookie, or a central `sessions` table.
 #[middleware]
 pub(crate) async fn keep_sessions_apart(request: Request, next: Next) -> laravel::Result<Response> {
     let Ok(session) = request.session().cloned() else {
@@ -271,13 +258,13 @@ pub(crate) async fn keep_sessions_apart(request: Request, next: Next) -> laravel
     };
     let owner = tenant::current().map_or_default(|id| id.to_string());
 
-    if session.get::<String>(OWNER).as_deref() != Some(owner.as_str()) {
+    if session.get::<String>(SESSION_KEY_OF_THE_OWNER).as_deref() != Some(owner.as_str()) {
         session.invalidate()?;
-        session.put(OWNER, owner.clone());
+        session.put(SESSION_KEY_OF_THE_OWNER, owner.clone());
     }
 
     let response = next.run(request).await;
-    session.put(OWNER, owner);
+    session.put(SESSION_KEY_OF_THE_OWNER, owner);
     Ok(response)
 }
 

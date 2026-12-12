@@ -627,3 +627,18 @@ async fn is_checks_the_tenant_that_the_work_runs_as(_app: Application) {
     assert!(!central(|| async { is("acme") }).await);
     assert!(!is("acme"));
 }
+
+fn with_a_listener_that_fails() -> Application {
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(async |_: Event<TenantEntered>| -> laravel::Result<()> {
+                Err(Error::NoTenantDatabase.into())
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_listener_that_fails)]
+async fn a_listener_that_fails_doesnt_stop_the_work(_app: Application) {
+    assert_eq!(run(tenant_id("acme"), || async { 7 }).await, 7);
+}

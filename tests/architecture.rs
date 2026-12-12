@@ -52,10 +52,6 @@ const SURFACES: [(&str, &[&str], &str); 5] = [
     ),
 ];
 
-/// The doc lines on items that aren't `pub`. Rustdoc shows none of them, so each is a comment. The
-/// count only goes down.
-const PRIVATE_DOCS: usize = 73;
-
 /// The modules that may turn off the tenant guard with `central`.
 const CENTRAL: [&str; 4] = ["identify", "impersonation", "registry", "tenant"];
 
@@ -156,27 +152,21 @@ fn the_library_has_no_comments() {
 }
 
 #[test]
-fn private_items_get_no_new_docs() {
+fn private_items_have_no_docs() {
     let mut found = Vec::new();
     for (file, text) in library_files() {
         let mut docs = PrivateDocs::default();
         docs.visit_file(&syn::parse_file(&text).expect("a file of the library parses"));
         found.extend(docs.0.into_iter().map(|line| format!("{file}:{line}")));
     }
-    let count = found.len();
 
     assert!(
-        count <= PRIVATE_DOCS,
-        "\nItems that aren't `pub` have {count} doc lines, and `PRIVATE_DOCS` in \
-         tests/architecture.rs allows {PRIVATE_DOCS}. Rustdoc shows no private item, so its doc is \
-         a comment. Put the fact of each new doc line in a name, a type, an assert's message, or a \
-         test that fails without it. Then delete the line:\n{}\n",
+        found.is_empty(),
+        "\nItems that aren't `pub` have doc lines:\n{}\nRustdoc shows no private item, so its doc \
+         is a comment. Put the fact of each line in a name, a type, an assert's message, or a test \
+         that fails without it. Then delete the line. Text that a derive reads, such as clap's \
+         help, goes in its attribute: `#[arg(help = \"...\")]`.\n",
         found.join("\n"),
-    );
-    assert!(
-        count >= PRIVATE_DOCS,
-        "\nItems that aren't `pub` have {count} doc lines now. Lower `PRIVATE_DOCS` in \
-         tests/architecture.rs to {count}, so that no new doc line takes the free place.\n"
     );
 }
 
